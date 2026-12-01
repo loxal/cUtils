@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com> -->
+
 # cUtils
 * coreUtils
 * consoleUtils
@@ -32,6 +34,10 @@ Bidirectional converter between HURL and HAR formats.
 ## [bitwarden-dedup](bitwarden-dedup/)
 
 Rust CLI that deduplicates a Bitwarden JSON vault export into an import-ready file. Uses a strict dedup key (name + username + password + TOTP + FIDO2 credentials + notes + custom fields + favorite) and merges URIs from dropped items into the kept item so no login URL is ever lost. TOTP secrets and passkey data are preserved verbatim.
+
+## [photos-mirror](photos-mirror/)
+
+Rust CLI to inventory Google Photos exports, verify or upload originals and metadata to Yandex Disk, and audit album membership.
 
 ## Support
 

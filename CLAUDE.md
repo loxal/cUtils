@@ -17,6 +17,7 @@ Collection of Rust CLI utilities for cloud AI media generation and format conver
 | `generate-audio/` | Google Cloud Lyria music generation (prompt → WAV) |
 | `generate-video/` | Google Cloud Veo video generation |
 | `transcribe-audio/` | Audio transcription utilities |
+| `photos-mirror/` | Google Photos export inventory, verified Yandex Disk uploads, and album audits |
 
 ## Build & Test
 
