@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use inventory::Inventory;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use yandex::{Disk, OperationStatus};
+use yandex::{Disk, ListedFile, OperationStatus};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -588,29 +588,75 @@ fn upload_receipt_path(disk: &Disk, state: &Path, login: &str, object: &Object) 
     anyhow::bail!("upload receipt attempt counter exhausted")
 }
 
+struct RemoteTree {
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, ListedFile>,
+}
+
+fn scan_remote_tree(disk: &Disk, root: &str) -> Result<RemoteTree> {
+    let mut dirs = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    if !disk.check_folder(root)? {
+        return Ok(RemoteTree { dirs, files });
+    }
+    dirs.insert(root.to_owned());
+    let mut frontier = vec![root.to_owned()];
+    while let Some(folder) = frontier.pop() {
+        let listing = disk
+            .list_folder(&folder)
+            .with_context(|| format!("listing remote folder {folder}"))?;
+        for dir_path in listing.dirs {
+            ensure!(
+                dirs.insert(dir_path.clone()),
+                "duplicate remote directory encountered during preflight"
+            );
+            frontier.push(dir_path);
+        }
+        for file in listing.files {
+            ensure!(
+                files.insert(file.path.clone(), file).is_none(),
+                "duplicate remote file encountered during preflight"
+            );
+        }
+    }
+    Ok(RemoteTree { dirs, files })
+}
+
+fn verify_listed_object(disk: &Disk, listed: &ListedFile, object: &Object) -> Result<()> {
+    ensure!(!listed.shared, "destination resource is shared");
+    ensure!(
+        listed.size == Some(object.bytes),
+        "destination path or size conflicts with the inventory"
+    );
+    if let Some(remote_hash) = listed.sha256.as_deref().filter(|h| !h.is_empty()) {
+        ensure!(
+            remote_hash.eq_ignore_ascii_case(&object.sha256),
+            "destination SHA-256 conflicts with the inventory"
+        );
+    } else {
+        ensure!(
+            disk.check_object(&object.remote, object.bytes, &object.sha256)?,
+            "listed remote object disappeared during preflight"
+        );
+    }
+    Ok(())
+}
+
 fn run_upload(src: &Inventory, login: &str, target_root: &str, state: Option<&Path>) -> Result<()> {
-    let objects = build_objects(src, &remote_root(target_root)?)?;
+    let root = remote_root(target_root)?;
+    let objects = build_objects(src, &root)?;
     let disk = Disk::connect(login)?;
+    let remote_tree = scan_remote_tree(&disk, &root)?;
     let mut missing = Vec::new();
     let mut bytes = 0u64;
-    let mut checked_folders = BTreeMap::new();
     for object in &objects {
-        let mut exists = true;
-        for folder in parent_folders(&object.remote) {
-            let checked = match checked_folders.get(folder) {
-                Some(checked) => *checked,
-                None => {
-                    let checked = disk.check_folder(folder)?;
-                    checked_folders.insert(folder, checked);
-                    checked
-                }
-            };
-            if !checked {
-                exists = false;
-                break;
-            }
-        }
-        if !exists || !disk.check_object(&object.remote, object.bytes, &object.sha256)? {
+        if let Some(listed) = remote_tree.files.get(&object.remote) {
+            verify_listed_object(&disk, listed, object)?;
+        } else {
+            ensure!(
+                !remote_tree.dirs.contains(&object.remote),
+                "destination path conflicts with an existing directory"
+            );
             disk.check_upload_size(object.bytes)?;
             bytes = bytes
                 .checked_add(object.bytes)
@@ -633,33 +679,83 @@ fn run_upload(src: &Inventory, login: &str, target_root: &str, state: Option<&Pa
         return Ok(());
     }
 
-    let total = missing.len();
-    let mut folders = BTreeSet::new();
+    let mut folders = remote_tree.dirs;
+    let mut uploaded = 0usize;
+    let mut failures = Vec::new();
     for object in missing {
-        let receipt = upload_receipt_path(&disk, state, login, object)?;
         for folder in parent_folders(&object.remote) {
-            if folders.insert(folder) {
+            if !folders.contains(folder) {
                 disk.ensure_folder(folder)?;
+                folders.insert(folder.to_owned());
             }
         }
-        disk.upload(
-            &object.local,
-            &object.remote,
-            object.bytes,
-            &object.sha256,
-            |operation_id| {
-                write_json(
-                    &receipt,
-                    &UploadReceipt {
-                        remote: object.remote.clone(),
-                        sha256: object.sha256.clone(),
-                        operation_id: operation_id.map(str::to_owned),
-                    },
-                )
-            },
-        )?;
+        let mut completed = false;
+        let mut last_error = None;
+        for retry_round in 0..3u32 {
+            let receipt = match upload_receipt_path(&disk, state, login, object) {
+                Ok(path) => path,
+                Err(error) => {
+                    last_error = Some(error);
+                    break;
+                }
+            };
+            match disk.upload(
+                &object.local,
+                &object.remote,
+                object.bytes,
+                &object.sha256,
+                |operation_id| {
+                    write_json(
+                        &receipt,
+                        &UploadReceipt {
+                            remote: object.remote.clone(),
+                            sha256: object.sha256.clone(),
+                            operation_id: operation_id.map(str::to_owned),
+                        },
+                    )
+                },
+            ) {
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "upload_object_failed remote={} round={} error={error:#}",
+                        object.remote, retry_round
+                    );
+                    if retry_round < 2 {
+                        std::thread::sleep(std::time::Duration::from_secs(
+                            5 * u64::from(retry_round + 1),
+                        ));
+                        if disk.check_object(&object.remote, object.bytes, &object.sha256)? {
+                            completed = true;
+                            break;
+                        }
+                        if upload_receipt_path(&disk, state, login, object).is_ok() {
+                            continue;
+                        }
+                    }
+                    last_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if completed {
+            uploaded += 1;
+        } else if let Some(error) = last_error {
+            failures.push((object.remote.clone(), error));
+        }
     }
-    println!("Uploaded and verified {total} objects");
+    println!(
+        "Uploaded and verified {uploaded} objects ({} failed)",
+        failures.len()
+    );
+    ensure!(
+        failures.is_empty(),
+        "{} object upload(s) failed while {uploaded} independent object(s) verified",
+        failures.len()
+    );
     Ok(())
 }
 

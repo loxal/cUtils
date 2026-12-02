@@ -32,14 +32,17 @@ selected library and you have all archive parts. Omit it for incremental
 exports.
 
 The first upload command checks the account, quota, paths, and existing object
-checksums. Before applying, verify the destination root and any existing
-subfolders are private in Yandex's sharing interface, including invitation
-access. Create the local state directory with owner-only permissions and
-keep it for retries. Each upload records a receipt before sending file bytes.
-A rerun skips verified objects and requires a resolved prior attempt before
-retrying an uncertain upload. An interrupted individual file may need to be
-transmitted again. Use the same `--target-root` for uploads and album audits.
-The default is `Google Photos Mirror`.
+checksums via paced, paginated folder listings (retrying transient HTTP `429`
+and `5xx` responses on idempotent `GET` requests only). Before applying, verify
+the destination root and any existing subfolders are private in Yandex's sharing
+interface, including invitation access. Create the local state directory with
+owner-only permissions and keep it for retries. Each upload records a receipt
+before sending file bytes. If one file fails, independent files continue
+uploading and only confirmed-failed operations are retried; uncertain uploads
+stay held for reconciliation. A rerun skips verified objects and requires a
+resolved prior attempt before retrying an uncertain upload. An interrupted
+individual file may need to be transmitted again. Use the same `--target-root`
+for uploads and album audits. The default is `Google Photos Mirror`.
 
 Media keeps the bytes in the export, including metadata embedded in those
 bytes. Yandex paths use stable item and format keys. Original filenames are
