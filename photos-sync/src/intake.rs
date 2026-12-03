@@ -425,7 +425,9 @@ fn extract_part(dest: &Path, analyzed: &AnalyzedArchive) -> Result<()> {
 
     let file = open_regular_nofollow(&analyzed.path)?;
     let mut archive = ZipArchive::new(file)?;
-    let mut buf = vec![0u8; 128 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    created_dirs.insert(gp_root.clone());
 
     for member in &analyzed.members {
         let mut target = gp_root.clone();
@@ -433,11 +435,16 @@ fn extract_part(dest: &Path, analyzed: &AnalyzedArchive) -> Result<()> {
             target.push(comp);
         }
         if member.is_dir {
-            fs::create_dir_all(&target)?;
+            if created_dirs.insert(target.clone()) {
+                fs::create_dir_all(&target)?;
+            }
             continue;
         }
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = target.parent()
+            && !created_dirs.contains(parent)
+        {
             fs::create_dir_all(parent)?;
+            created_dirs.insert(parent.to_path_buf());
         }
         let mut zip_entry = archive.by_index(member.index)?;
         let mut out = File::create(&target)?;
@@ -454,7 +461,8 @@ fn extract_part(dest: &Path, analyzed: &AnalyzedArchive) -> Result<()> {
             out.write_all(&buf[..n])?;
             written += n as u64;
         }
-        out.sync_all()?;
+        // Part atomicity is enforced by wiping incomplete part dirs on restart
+        // and fsyncing `.takeout-complete.json` once extraction + verification pass.
         ensure!(
             written == member.size,
             "extracted size mismatch for {} in {}",
@@ -510,16 +518,58 @@ pub fn run_intake(opts: &IntakeOptions) -> Result<(IntakeReport, bool)> {
     };
     let (free_bytes, block_size) = free_bytes_and_block(stat_target)?;
 
-    let mut analyzed = Vec::with_capacity(opts.archives.len());
+    // Analyze all archives in parallel across CPU cores.
+    let mut analyzed = {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(opts.archives.len())
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out: std::sync::Mutex<Vec<AnalyzedArchive>> = std::sync::Mutex::new(Vec::new());
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(archive_path) = opts.archives.get(i) else {
+                            break;
+                        };
+                        match analyze_archive(archive_path, block_size) {
+                            Ok(item) => {
+                                if let Ok(mut guard) = out.lock() {
+                                    guard.push(item);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut slot) = first_err.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+        out.into_inner().unwrap_or_default()
+    };
     let mut seen_stems = BTreeSet::new();
-    for archive_path in &opts.archives {
-        let item = analyze_archive(archive_path, block_size)?;
+    for item in &analyzed {
         ensure!(
             seen_stems.insert(item.part_stem.clone()),
             "duplicate archive part stem: {}",
             item.part_stem
         );
-        analyzed.push(item);
     }
     analyzed.sort_by(|a, b| a.part_stem.cmp(&b.part_stem));
 
@@ -568,13 +618,48 @@ pub fn run_intake(opts: &IntakeOptions) -> Result<(IntakeReport, bool)> {
 
     let mut newly_completed = None;
     if opts.extract && ok_to_proceed {
-        let mut done_now = 0usize;
-        for idx in &pending_indexes {
-            extract_part(&dest, &analyzed[*idx])?;
-            part_reports[*idx].completed = true;
-            done_now += 1;
+        if !pending_indexes.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .min(pending_indexes.len())
+                .max(1);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+            let dest_ref = &dest;
+            let analyzed_ref = &analyzed;
+            let pending_ref = &pending_indexes;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                                break;
+                            }
+                            let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&idx) = pending_ref.get(pos) else {
+                                break;
+                            };
+                            if let Err(err) = extract_part(dest_ref, &analyzed_ref[idx]) {
+                                if let Ok(mut slot) = first_err.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().ok().flatten() {
+                return Err(err);
+            }
         }
-        newly_completed = Some(done_now);
+        for &idx in &pending_indexes {
+            part_reports[idx].completed = true;
+        }
+        newly_completed = Some(pending_indexes.len());
     }
 
     let ledger_written = if opts.extract && ok_to_proceed {
@@ -639,10 +724,58 @@ fn write_intake_ledger(
         });
         writeln!(out, "{}", serde_json::to_string(&delivery)?)?;
 
+        // Hash all archives in parallel before emitting ledger lines in deterministic order.
+        let hashed_archives: Vec<(u64, String)> = {
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .min(analyzed.len())
+                .max(1);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: std::sync::Mutex<Vec<(usize, (u64, String))>> =
+                std::sync::Mutex::new(Vec::new());
+            let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(a) = analyzed.get(idx) else {
+                                break;
+                            };
+                            match hash_file(&a.path) {
+                                Ok(pair) => {
+                                    if let Ok(mut guard) = results.lock() {
+                                        guard.push((idx, pair));
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(mut slot) = first_err.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().ok().flatten() {
+                return Err(err);
+            }
+            let mut pairs = results.into_inner().unwrap_or_default();
+            pairs.sort_by_key(|(idx, _)| *idx);
+            pairs.into_iter().map(|(_, p)| p).collect()
+        };
+
         let mut total_files = 0usize;
         let mut total_bytes = 0u64;
-        for a in analyzed {
-            let (bytes, sha256) = hash_file(&a.path)?;
+        for (a, (bytes, sha256)) in analyzed.iter().zip(hashed_archives) {
             ensure!(
                 bytes == a.archive_bytes,
                 "archive size changed during hashing: {}",

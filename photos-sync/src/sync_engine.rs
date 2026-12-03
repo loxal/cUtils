@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use std::os::unix::io::AsRawFd;
 const LARGE_FILE_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 const MIN_STALE_OP_SECS: u64 = 15 * 60;
 const CONSERVATIVE_STALE_RATE_BPS: u64 = 64 * 1024;
+const ROOT_ATTESTATION_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncObject {
@@ -361,7 +362,7 @@ pub fn scan_remote_tree_parallel(
     strict_private: bool,
 ) -> Result<RemoteTree> {
     let mut dirs = BTreeSet::new();
-    let mut files = BTreeMap::new();
+    let files = BTreeMap::new();
     let mut shared_paths = Vec::new();
     let mut root_shared = false;
 
@@ -396,94 +397,113 @@ pub fn scan_remote_tree_parallel(
     }
 
     dirs.insert(root.to_owned());
-    let scan_workers = usize::from(workers.clamp(1, 6));
-    let mut current_level = vec![root.to_owned()];
+    let scan_workers = usize::from(workers.clamp(1, 8));
 
-    while !current_level.is_empty() {
-        let queue = Mutex::new(VecDeque::from(current_level));
-        let next_level = Mutex::new(Vec::<String>::new());
-        let batch_files = Mutex::new(Vec::<ListedFile>::new());
-        let batch_shared = Mutex::new(Vec::<String>::new());
-        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-        let thread_count = scan_workers.min(queue.lock().unwrap().len()).max(1);
-
-        thread::scope(|scope| {
-            for _ in 0..thread_count {
-                scope.spawn(|| {
-                    loop {
-                        if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
-                            break;
-                        }
-                        let folder = {
-                            let Ok(mut q) = queue.lock() else { break };
-                            q.pop_front()
-                        };
-                        let Some(folder) = folder else { break };
-                        let res = if strict_private {
-                            disk.list_folder(&folder)
-                        } else {
-                            disk.list_folder_audit(&folder)
-                        }
-                        .with_context(|| format!("listing remote folder {folder}"));
-                        match res {
-                            Ok(listing) => {
-                                if let Ok(mut n) = next_level.lock() {
-                                    n.extend(listing.dirs);
-                                }
-                                if let Ok(mut s) = batch_shared.lock() {
-                                    for sd in listing.shared_dirs {
-                                        s.push(sd.path);
-                                    }
-                                }
-                                if let Ok(mut f) = batch_files.lock() {
-                                    f.extend(listing.files);
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut slot) = first_err.lock()
-                                    && slot.is_none()
-                                {
-                                    *slot = Some(err);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        if let Some(err) = first_err.into_inner().ok().flatten() {
-            return Err(err);
-        }
-        let mut dedup_next = Vec::new();
-        for d in next_level.into_inner().unwrap_or_default() {
-            ensure!(
-                dirs.insert(d.clone()),
-                "duplicate remote directory encountered during scan: {d}"
-            );
-            dedup_next.push(d);
-        }
-        shared_paths.extend(batch_shared.into_inner().unwrap_or_default());
-        for file in batch_files.into_inner().unwrap_or_default() {
-            if file.shared {
-                shared_paths.push(file.path.clone());
-            }
-            ensure!(
-                files.insert(file.path.clone(), file).is_none(),
-                "duplicate remote file encountered during scan"
-            );
-        }
-        dedup_next.sort();
-        current_level = dedup_next;
+    struct ScanState {
+        queue: VecDeque<String>,
+        active: usize,
+        dirs: BTreeSet<String>,
+        files: BTreeMap<String, ListedFile>,
+        shared_paths: Vec<String>,
+        first_err: Option<anyhow::Error>,
     }
 
-    shared_paths.sort();
-    shared_paths.dedup();
-    Ok(RemoteTree {
+    let state = Mutex::new(ScanState {
+        queue: VecDeque::from([root.to_owned()]),
+        active: 0,
         dirs,
         files,
         shared_paths,
+        first_err: None,
+    });
+    let cv = Condvar::new();
+
+    thread::scope(|scope| {
+        for _ in 0..scan_workers {
+            scope.spawn(|| {
+                loop {
+                    let folder = {
+                        let Ok(mut st) = state.lock() else { break };
+                        loop {
+                            if st.first_err.is_some() {
+                                return;
+                            }
+                            if let Some(next) = st.queue.pop_front() {
+                                st.active += 1;
+                                break next;
+                            }
+                            if st.active == 0 {
+                                return;
+                            }
+                            st = match cv.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    let res = if strict_private {
+                        disk.list_folder(&folder)
+                    } else {
+                        disk.list_folder_audit(&folder)
+                    }
+                    .with_context(|| format!("listing remote folder {folder}"));
+
+                    let Ok(mut st) = state.lock() else { break };
+                    st.active -= 1;
+                    match res {
+                        Ok(listing) => {
+                            for d in listing.dirs {
+                                if !st.dirs.insert(d.clone()) {
+                                    if st.first_err.is_none() {
+                                        st.first_err = Some(anyhow::anyhow!(
+                                            "duplicate remote directory encountered during scan: {d}"
+                                        ));
+                                    }
+                                    cv.notify_all();
+                                    return;
+                                }
+                                st.queue.push_back(d);
+                            }
+                            for sd in listing.shared_dirs {
+                                st.shared_paths.push(sd.path);
+                            }
+                            for file in listing.files {
+                                if file.shared {
+                                    st.shared_paths.push(file.path.clone());
+                                }
+                                if st.files.insert(file.path.clone(), file).is_some() {
+                                    if st.first_err.is_none() {
+                                        st.first_err = Some(anyhow::anyhow!(
+                                            "duplicate remote file encountered during scan"
+                                        ));
+                                    }
+                                    cv.notify_all();
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if st.first_err.is_none() {
+                                st.first_err = Some(err);
+                            }
+                        }
+                    }
+                    cv.notify_all();
+                }
+            });
+        }
+    });
+
+    let mut final_state = state.into_inner().unwrap();
+    if let Some(err) = final_state.first_err {
+        return Err(err);
+    }
+    final_state.shared_paths.sort();
+    final_state.shared_paths.dedup();
+    Ok(RemoteTree {
+        dirs: final_state.dirs,
+        files: final_state.files,
+        shared_paths: final_state.shared_paths,
         root_missing: false,
         root_shared,
     })
@@ -781,13 +801,48 @@ fn create_missing_folders_parallel(
     Ok(failed_folders)
 }
 
+struct RootAttestationGuard {
+    last_checked: Mutex<Instant>,
+}
+
+impl RootAttestationGuard {
+    fn new_fresh() -> Self {
+        Self {
+            last_checked: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn verify_if_stale(&self, disk: &Disk, root: &str, root_id: Option<&str>) -> Result<()> {
+        let Some(rid) = root_id else {
+            return Ok(());
+        };
+        let needs_check = {
+            let guard = self
+                .last_checked
+                .lock()
+                .map_err(|_| anyhow::anyhow!("root attestation lock poisoned"))?;
+            guard.elapsed() >= ROOT_ATTESTATION_TTL
+        };
+        if needs_check {
+            disk.check_root(root, rid)?;
+            if let Ok(mut guard) = self.last_checked.lock() {
+                *guard = Instant::now();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_one_with_fd_pin(
     disk: &Disk,
     obj: &SyncObject,
     root: &str,
     root_id: Option<&str>,
+    root_guard: &RootAttestationGuard,
     attempt: u32,
     receipt_path: &Path,
+    skip_precheck: bool,
 ) -> std::result::Result<(), crate::yandex::UploadError> {
     let local = obj
         .local
@@ -817,10 +872,8 @@ fn upload_one_with_fd_pin(
     #[cfg(not(unix))]
     let upload_path = local.to_path_buf();
 
-    let result = disk.upload(&upload_path, &obj.remote, obj.bytes, &obj.sha256, |op_id| {
-        if let Some(rid) = root_id {
-            disk.check_root(root, rid)?;
-        }
+    let before_put = |op_id: Option<&str>| {
+        root_guard.verify_if_stale(disk, root, root_id)?;
         write_json_once(
             receipt_path,
             &UploadReceipt {
@@ -836,7 +889,24 @@ fn upload_one_with_fd_pin(
                 pre_connect_failure: None,
             },
         )
-    });
+    };
+    let result = if skip_precheck {
+        disk.upload_missing(
+            &upload_path,
+            &obj.remote,
+            obj.bytes,
+            &obj.sha256,
+            before_put,
+        )
+    } else {
+        disk.upload(
+            &upload_path,
+            &obj.remote,
+            obj.bytes,
+            &obj.sha256,
+            before_put,
+        )
+    };
     drop(pinned_file);
     result
 }
@@ -992,7 +1062,7 @@ pub fn run_upload_objects_with_disk(
     };
 
     let mut existing = 0usize;
-    let mut ready = Vec::new();
+    let mut ready: Vec<(SyncObject, Option<(u32, PathBuf)>)> = Vec::new();
     let mut held: Vec<(String, String)> = Vec::new();
     let mut bytes_to_upload = 0u64;
     let mut verified_by_sha: BTreeMap<String, String> = BTreeMap::new();
@@ -1013,11 +1083,11 @@ pub fn run_upload_objects_with_disk(
             disk.check_upload_size(object.bytes)?;
             if let Some(state) = state_path.as_deref() {
                 match plan_object_receipt(disk, state, &opts.receipt_login, root_id, object)? {
-                    ReceiptPlan::Put(_, _) => {
+                    ReceiptPlan::Put(attempt, receipt_path) => {
                         bytes_to_upload = bytes_to_upload
                             .checked_add(object.bytes)
                             .context("mirror exceeds supported size")?;
-                        ready.push(object.clone());
+                        ready.push((object.clone(), Some((attempt, receipt_path))));
                     }
                     ReceiptPlan::Hold(reason) => {
                         held.push((object.remote.clone(), reason));
@@ -1027,7 +1097,7 @@ pub fn run_upload_objects_with_disk(
                 bytes_to_upload = bytes_to_upload
                     .checked_add(object.bytes)
                     .context("mirror exceeds supported size")?;
-                ready.push(object.clone());
+                ready.push((object.clone(), None));
             }
         }
     }
@@ -1068,7 +1138,7 @@ pub fn run_upload_objects_with_disk(
 
     // Create all missing parent folders level-by-level in parallel.
     let mut missing_folders = BTreeSet::new();
-    for obj in &ready {
+    for (obj, _) in &ready {
         for folder in parent_folders(&obj.remote) {
             if !remote_tree.dirs.contains(&folder) {
                 missing_folders.insert(folder);
@@ -1078,203 +1148,326 @@ pub fn run_upload_objects_with_disk(
     let failed_folders =
         create_missing_folders_parallel(disk, missing_folders.into_iter().collect(), opts.workers)?;
 
-    // Dual-lane LPT + album-first scheduling (strictly 1 worker when --workers 1)
-    let (large_queue, small_queue) = schedule_ready_objects(&ready);
-    let total_workers = usize::from(opts.workers.clamp(1, 12));
-    let (large_workers, small_workers) = if total_workers == 1 {
-        (0, 0)
+    // Build preflight receipt lookup (reused directly by workers; zero redundant re-planning).
+    let mut preflight_receipts: BTreeMap<usize, (u32, PathBuf)> = BTreeMap::new();
+    let mut ready_objs = Vec::with_capacity(ready.len());
+    for (obj, plan) in ready {
+        if let Some(p) = plan {
+            preflight_receipts.insert(obj.manifest_index, p);
+        }
+        ready_objs.push(obj);
+    }
+
+    // Partition ready objects to guarantee ZERO same-batch duplicate SHA-256 PUTs:
+    // 1) Already on remote (`verified_by_sha`) => immediate `copy_queue`
+    // 2) First missing copy of each SHA-256 => leader in `large_queue`/`small_queue`
+    // 3) Additional copies of same SHA-256 => parked in `followers_by_sha` until leader finishes
+    let mut copy_queue_init = VecDeque::new();
+    let mut leaders = Vec::new();
+    let mut followers_init: BTreeMap<String, Vec<SyncObject>> = BTreeMap::new();
+    let mut claimed_leader_shas: BTreeSet<String> = BTreeSet::new();
+
+    if opts.server_side_copy {
+        for obj in ready_objs {
+            if verified_by_sha.contains_key(&obj.sha256) {
+                copy_queue_init.push_back(obj);
+            } else if claimed_leader_shas.insert(obj.sha256.clone()) {
+                leaders.push(obj);
+            } else {
+                followers_init
+                    .entry(obj.sha256.clone())
+                    .or_default()
+                    .push(obj);
+            }
+        }
     } else {
-        let lw = if large_queue.is_empty() {
-            0
-        } else {
-            (total_workers / 3).max(1).min(large_queue.len())
-        };
-        let sw = if small_queue.is_empty() {
-            0
-        } else {
-            total_workers
-                .saturating_sub(lw)
-                .max(1)
-                .min(small_queue.len())
-        };
-        (lw, sw)
+        leaders = ready_objs;
+    }
+
+    let (large_init, small_init) = schedule_ready_objects(&leaders);
+    let total_workers = usize::from(opts.workers.clamp(1, 12));
+    let large_pref_workers = if large_init.is_empty() || total_workers == 1 {
+        0
+    } else {
+        (total_workers / 3).max(1)
     };
 
-    let verified_map = Arc::new(Mutex::new(verified_by_sha));
-    let uploaded_count = Arc::new(Mutex::new(0usize));
-    let copied_count = Arc::new(Mutex::new(0usize));
-    let deferred: Arc<Mutex<Vec<(SyncObject, UploadFailureKind, String)>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let failed_folders_arc = Arc::new(failed_folders);
+    struct WorkPool {
+        copy_queue: VecDeque<SyncObject>,
+        large_queue: VecDeque<SyncObject>,
+        small_queue: VecDeque<SyncObject>,
+        followers_by_sha: BTreeMap<String, Vec<SyncObject>>,
+        verified_by_sha: BTreeMap<String, String>,
+        active_workers: usize,
+        uploaded_count: usize,
+        copied_count: usize,
+        deferred: Vec<(SyncObject, UploadFailureKind, String)>,
+    }
 
+    let pool = Arc::new(Mutex::new(WorkPool {
+        copy_queue: copy_queue_init,
+        large_queue: VecDeque::from(large_init),
+        small_queue: VecDeque::from(small_init),
+        followers_by_sha: followers_init,
+        verified_by_sha,
+        active_workers: 0,
+        uploaded_count: 0,
+        copied_count: 0,
+        deferred: Vec::new(),
+    }));
+    let cv = Arc::new(Condvar::new());
+    let root_guard = Arc::new(RootAttestationGuard::new_fresh());
+    let preflight_receipts = Arc::new(preflight_receipts);
+    let failed_folders_arc = Arc::new(failed_folders);
     let disk_ref = disk;
     let root_ref = root.as_str();
-    let process_queue = |queue: Arc<Mutex<VecDeque<SyncObject>>>, worker_count: usize| {
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let q = Arc::clone(&queue);
-                let vmap = Arc::clone(&verified_map);
-                let up_c = Arc::clone(&uploaded_count);
-                let cp_c = Arc::clone(&copied_count);
-                let def = Arc::clone(&deferred);
-                let bad_dirs = Arc::clone(&failed_folders_arc);
-                scope.spawn(move || {
-                    loop {
-                        let obj = {
-                            let Ok(mut lock) = q.lock() else { break };
-                            lock.pop_front()
-                        };
-                        let Some(obj) = obj else { break };
 
-                        // Skip if a required parent folder failed creation.
-                        if parent_folders(&obj.remote)
-                            .iter()
-                            .any(|f| bad_dirs.contains(f))
-                        {
-                            if let Ok(mut d) = def.lock() {
-                                d.push((
-                                    obj,
-                                    UploadFailureKind::PreConnect,
-                                    "parent folder creation failed".to_owned(),
-                                ));
+    // Unified cross-lane work-stealing worker pool: 100% worker utilization until all queues drain.
+    thread::scope(|scope| {
+        for worker_idx in 0..total_workers {
+            let prefer_large = worker_idx < large_pref_workers || total_workers == 1;
+            let pool_c = Arc::clone(&pool);
+            let cv_c = Arc::clone(&cv);
+            let rg_c = Arc::clone(&root_guard);
+            let receipts_c = Arc::clone(&preflight_receipts);
+            let bad_dirs = Arc::clone(&failed_folders_arc);
+            scope.spawn(move || {
+                loop {
+                    let (obj, copy_src) = {
+                        let Ok(mut st) = pool_c.lock() else { break };
+                        loop {
+                            let next = if let Some(o) = st.copy_queue.pop_front() {
+                                let src = st.verified_by_sha.get(&o.sha256).cloned();
+                                Some((o, src))
+                            } else if prefer_large {
+                                st.large_queue
+                                    .pop_front()
+                                    .or_else(|| st.small_queue.pop_front())
+                                    .map(|o| {
+                                        let src = opts
+                                            .server_side_copy
+                                            .then(|| st.verified_by_sha.get(&o.sha256).cloned())
+                                            .flatten();
+                                        (o, src)
+                                    })
+                            } else {
+                                st.small_queue
+                                    .pop_front()
+                                    .or_else(|| st.large_queue.pop_front())
+                                    .map(|o| {
+                                        let src = opts
+                                            .server_side_copy
+                                            .then(|| st.verified_by_sha.get(&o.sha256).cloned())
+                                            .flatten();
+                                        (o, src)
+                                    })
+                            };
+                            if let Some(work) = next {
+                                st.active_workers += 1;
+                                break work;
                             }
-                            continue;
+                            if st.active_workers == 0 {
+                                // Drain any stranded followers if all leaders finished/failed.
+                                let stranded: Vec<SyncObject> = st
+                                    .followers_by_sha
+                                    .values_mut()
+                                    .flat_map(|v| v.drain(..))
+                                    .collect();
+                                st.followers_by_sha.clear();
+                                if stranded.is_empty() {
+                                    return;
+                                }
+                                for s in stranded {
+                                    if s.bytes >= LARGE_FILE_THRESHOLD_BYTES {
+                                        st.large_queue.push_back(s);
+                                    } else {
+                                        st.small_queue.push_back(s);
+                                    }
+                                }
+                                continue;
+                            }
+                            st = match cv_c.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
                         }
+                    };
 
-                        // Fast path: server-side copy deduplication for identical SHA-256 already on Yandex!
-                        if opts.server_side_copy {
-                            let existing_src =
-                                { vmap.lock().ok().and_then(|m| m.get(&obj.sha256).cloned()) };
-                            if let Some(src_remote) = existing_src
-                                && src_remote != obj.remote
+                    // Skip if a required parent folder failed creation.
+                    if parent_folders(&obj.remote)
+                        .iter()
+                        .any(|f| bad_dirs.contains(f))
+                    {
+                        if let Ok(mut st) = pool_c.lock() {
+                            st.active_workers -= 1;
+                            if let Some(mut followers) = st.followers_by_sha.remove(&obj.sha256)
+                                && !followers.is_empty()
                             {
-                                match disk_ref.copy_resource(
-                                    &src_remote,
-                                    &obj.remote,
-                                    obj.bytes,
-                                    &obj.sha256,
-                                ) {
-                                    Ok(()) => {
-                                        write_verified_receipt(
-                                            state,
-                                            &opts.receipt_login,
-                                            root_id,
-                                            &obj,
-                                            0,
-                                        );
-                                        if let Ok(mut c) = cp_c.lock() {
-                                            *c += 1;
-                                        }
-                                        if let Ok(mut u) = up_c.lock() {
-                                            *u += 1;
-                                        }
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "server_side_copy_fallback remote={} error={err:#}",
-                                            obj.remote
-                                        );
-                                    }
+                                let next_leader = followers.remove(0);
+                                if !followers.is_empty() {
+                                    st.followers_by_sha.insert(obj.sha256.clone(), followers);
+                                }
+                                if next_leader.bytes >= LARGE_FILE_THRESHOLD_BYTES {
+                                    st.large_queue.push_back(next_leader);
+                                } else {
+                                    st.small_queue.push_back(next_leader);
                                 }
                             }
+                            st.deferred.push((
+                                obj,
+                                UploadFailureKind::PreConnect,
+                                "parent folder creation failed".to_owned(),
+                            ));
                         }
+                        cv_c.notify_all();
+                        continue;
+                    }
 
-                        match plan_object_receipt(
-                            disk_ref,
-                            state,
-                            &opts.receipt_login,
-                            root_id,
-                            &obj,
+                    // Fast path: server-side copy deduplication (0 bytes uploaded!)
+                    let mut done_via_copy = false;
+                    if opts.server_side_copy
+                        && let Some(src_remote) = copy_src
+                        && src_remote != obj.remote
+                    {
+                        match disk_ref.copy_resource_missing(
+                            &src_remote,
+                            &obj.remote,
+                            obj.bytes,
+                            &obj.sha256,
                         ) {
-                            Ok(ReceiptPlan::Put(attempt, receipt_path)) => {
-                                match upload_one_with_fd_pin(
-                                    disk_ref,
-                                    &obj,
-                                    root_ref,
+                            Ok(()) => {
+                                write_verified_receipt(
+                                    state,
+                                    &opts.receipt_login,
                                     root_id,
-                                    attempt,
-                                    &receipt_path,
-                                ) {
-                                    Ok(()) => {
-                                        write_verified_receipt(
-                                            state,
-                                            &opts.receipt_login,
-                                            root_id,
-                                            &obj,
-                                            attempt,
-                                        );
-                                        if let Ok(mut m) = vmap.lock() {
-                                            m.entry(obj.sha256.clone())
-                                                .or_insert_with(|| obj.remote.clone());
-                                        }
-                                        if let Ok(mut u) = up_c.lock() {
-                                            *u += 1;
-                                        }
-                                    }
-                                    Err(uerr) => {
-                                        eprintln!(
-                                            "upload_deferred remote={} kind={:?} error={uerr}",
-                                            obj.remote, uerr.kind
-                                        );
-                                        if uerr.kind == UploadFailureKind::PreConnect
-                                            && receipt_path.exists()
-                                            && let Ok(mut rec) =
-                                                read_external_json::<UploadReceipt>(&receipt_path)
-                                        {
-                                            rec.pre_connect_failure = Some(true);
-                                            let _ = write_json_atomic(&receipt_path, &rec);
-                                        }
-                                        if let Ok(mut d) = def.lock() {
-                                            d.push((obj, uerr.kind, uerr.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(ReceiptPlan::Hold(reason)) => {
-                                if let Ok(mut d) = def.lock() {
-                                    d.push((obj, UploadFailureKind::UncertainTransfer, reason));
-                                }
+                                    &obj,
+                                    0,
+                                );
+                                done_via_copy = true;
                             }
                             Err(err) => {
-                                if let Ok(mut d) = def.lock() {
-                                    d.push((
-                                        obj,
-                                        UploadFailureKind::UncertainTransfer,
-                                        format!("{err:#}"),
-                                    ));
-                                }
+                                eprintln!(
+                                    "server_side_copy_fallback remote={} error={err:#}",
+                                    obj.remote
+                                );
                             }
                         }
                     }
-                });
-            }
-        });
-    };
 
-    // Run both lanes concurrently when workers > 1, or strictly sequentially on 1 worker.
-    if total_workers == 1 {
-        let mut combined = VecDeque::with_capacity(large_queue.len() + small_queue.len());
-        combined.extend(large_queue);
-        combined.extend(small_queue);
-        if !combined.is_empty() {
-            process_queue(Arc::new(Mutex::new(combined)), 1);
+                    if done_via_copy {
+                        if let Ok(mut st) = pool_c.lock() {
+                            st.active_workers -= 1;
+                            st.copied_count += 1;
+                            st.uploaded_count += 1;
+                        }
+                        cv_c.notify_all();
+                        continue;
+                    }
+
+                    // Reuse preflight receipt plan directly (zero duplicate receipt stat/op GETs).
+                    let plan_res = match receipts_c.get(&obj.manifest_index) {
+                        Some((attempt, receipt_path)) => {
+                            Ok(ReceiptPlan::Put(*attempt, receipt_path.clone()))
+                        }
+                        None => {
+                            plan_object_receipt(disk_ref, state, &opts.receipt_login, root_id, &obj)
+                        }
+                    };
+
+                    let upload_outcome = match plan_res {
+                        Ok(ReceiptPlan::Put(attempt, receipt_path)) => {
+                            match upload_one_with_fd_pin(
+                                disk_ref,
+                                &obj,
+                                root_ref,
+                                root_id,
+                                &rg_c,
+                                attempt,
+                                &receipt_path,
+                                true,
+                            ) {
+                                Ok(()) => {
+                                    write_verified_receipt(
+                                        state,
+                                        &opts.receipt_login,
+                                        root_id,
+                                        &obj,
+                                        attempt,
+                                    );
+                                    Ok(())
+                                }
+                                Err(uerr) => {
+                                    eprintln!(
+                                        "upload_deferred remote={} kind={:?} error={uerr}",
+                                        obj.remote, uerr.kind
+                                    );
+                                    if uerr.kind == UploadFailureKind::PreConnect
+                                        && receipt_path.exists()
+                                        && let Ok(mut rec) =
+                                            read_external_json::<UploadReceipt>(&receipt_path)
+                                    {
+                                        rec.pre_connect_failure = Some(true);
+                                        let _ = write_json_atomic(&receipt_path, &rec);
+                                    }
+                                    Err((uerr.kind, uerr.to_string()))
+                                }
+                            }
+                        }
+                        Ok(ReceiptPlan::Hold(reason)) => {
+                            Err((UploadFailureKind::UncertainTransfer, reason))
+                        }
+                        Err(err) => Err((UploadFailureKind::UncertainTransfer, format!("{err:#}"))),
+                    };
+
+                    if let Ok(mut st) = pool_c.lock() {
+                        st.active_workers -= 1;
+                        match upload_outcome {
+                            Ok(()) => {
+                                st.uploaded_count += 1;
+                                st.verified_by_sha
+                                    .entry(obj.sha256.clone())
+                                    .or_insert_with(|| obj.remote.clone());
+                                // Unlock all same-SHA followers immediately into copy_queue!
+                                if let Some(followers) = st.followers_by_sha.remove(&obj.sha256) {
+                                    for follower in followers {
+                                        st.copy_queue.push_back(follower);
+                                    }
+                                }
+                            }
+                            Err((kind, reason)) => {
+                                // Promote next follower as leader if one is waiting on this SHA.
+                                if let Some(mut followers) = st.followers_by_sha.remove(&obj.sha256)
+                                    && !followers.is_empty()
+                                {
+                                    let next_leader = followers.remove(0);
+                                    if !followers.is_empty() {
+                                        st.followers_by_sha.insert(obj.sha256.clone(), followers);
+                                    }
+                                    if next_leader.bytes >= LARGE_FILE_THRESHOLD_BYTES {
+                                        st.large_queue.push_back(next_leader);
+                                    } else {
+                                        st.small_queue.push_back(next_leader);
+                                    }
+                                }
+                                st.deferred.push((obj, kind, reason));
+                            }
+                        }
+                    }
+                    cv_c.notify_all();
+                }
+            });
         }
-    } else {
-        thread::scope(|outer| {
-            if large_workers > 0 {
-                let lq = Arc::new(Mutex::new(VecDeque::from(large_queue)));
-                outer.spawn(move || process_queue(lq, large_workers));
-            }
-            if small_workers > 0 {
-                let sq = Arc::new(Mutex::new(VecDeque::from(small_queue)));
-                outer.spawn(move || process_queue(sq, small_workers));
-            }
-        });
-    }
+    });
 
-    // End-of-run deferred reconcile & retry passes with exponential backoff.
-    let mut pending_deferred = deferred.lock().unwrap().drain(..).collect::<Vec<_>>();
+    // End-of-run deferred reconcile & retry passes with exponential backoff & folder cache.
+    let mut final_state = pool.lock().unwrap();
+    let mut pending_deferred = std::mem::take(&mut final_state.deferred);
+    let mut verified_by_sha_final = std::mem::take(&mut final_state.verified_by_sha);
+    let mut uploaded = final_state.uploaded_count;
+    let mut copied = final_state.copied_count;
+    drop(final_state);
+
+    let mut verified_folders: BTreeSet<String> = remote_tree.dirs;
     let mut final_failures: Vec<(String, String)> = Vec::new();
     let backoff_schedule: [u64; 2] = if cfg!(test) { [0, 0] } else { [30, 60] };
 
@@ -1291,12 +1484,14 @@ pub fn run_upload_objects_with_disk(
         }
         let mut next_deferred = Vec::new();
         for (obj, kind, prev_err) in pending_deferred {
-            // Re-ensure folders if needed
             let mut folder_ok = true;
             for folder in parent_folders(&obj.remote) {
-                if disk.ensure_folder(&folder).is_err() {
-                    folder_ok = false;
-                    break;
+                if !verified_folders.contains(&folder) {
+                    if disk.ensure_folder(&folder).is_err() {
+                        folder_ok = false;
+                        break;
+                    }
+                    verified_folders.insert(folder);
                 }
             }
             if !folder_ok {
@@ -1307,9 +1502,10 @@ pub fn run_upload_objects_with_disk(
             match disk.check_object(&obj.remote, obj.bytes, &obj.sha256) {
                 Ok(true) => {
                     write_verified_receipt(state, &opts.receipt_login, root_id, &obj, 0);
-                    if let Ok(mut u) = uploaded_count.lock() {
-                        *u += 1;
-                    }
+                    verified_by_sha_final
+                        .entry(obj.sha256.clone())
+                        .or_insert_with(|| obj.remote.clone());
+                    uploaded += 1;
                     continue;
                 }
                 Ok(false) => {}
@@ -1318,11 +1514,32 @@ pub fn run_upload_objects_with_disk(
                     continue;
                 }
             }
+            // If another copy of this SHA succeeded meanwhile, server-side copy it!
+            if opts.server_side_copy
+                && let Some(src_remote) = verified_by_sha_final.get(&obj.sha256).cloned()
+                && src_remote != obj.remote
+                && disk
+                    .copy_resource_missing(&src_remote, &obj.remote, obj.bytes, &obj.sha256)
+                    .is_ok()
+            {
+                write_verified_receipt(state, &opts.receipt_login, root_id, &obj, 0);
+                copied += 1;
+                uploaded += 1;
+                continue;
+            }
             // Check receipt status; retries confirmed-failed and proven PreConnect attempts.
             match plan_object_receipt(disk, state, &opts.receipt_login, root_id, &obj) {
                 Ok(ReceiptPlan::Put(attempt, receipt_path)) => {
-                    match upload_one_with_fd_pin(disk, &obj, &root, root_id, attempt, &receipt_path)
-                    {
+                    match upload_one_with_fd_pin(
+                        disk,
+                        &obj,
+                        &root,
+                        root_id,
+                        &root_guard,
+                        attempt,
+                        &receipt_path,
+                        false,
+                    ) {
                         Ok(()) => {
                             write_verified_receipt(
                                 state,
@@ -1331,9 +1548,10 @@ pub fn run_upload_objects_with_disk(
                                 &obj,
                                 attempt,
                             );
-                            if let Ok(mut u) = uploaded_count.lock() {
-                                *u += 1;
-                            }
+                            verified_by_sha_final
+                                .entry(obj.sha256.clone())
+                                .or_insert_with(|| obj.remote.clone());
+                            uploaded += 1;
                         }
                         Err(uerr) => {
                             if uerr.kind == UploadFailureKind::PreConnect
@@ -1367,8 +1585,6 @@ pub fn run_upload_objects_with_disk(
         disk.check_root(&root, rid)?;
     }
 
-    let uploaded = *uploaded_count.lock().unwrap();
-    let copied = *copied_count.lock().unwrap();
     println!(
         "Uploaded and verified {uploaded} objects ({copied} via server-side copy, {} failed, {} held)",
         final_failures.len(),
@@ -1860,7 +2076,7 @@ mod tests {
                         r#"{"user":{"login":"tester"},"total_space":100000,"used_space":0,"max_file_size":50000}"#.to_owned(),
                     )
                 } else if method == "GET"
-                    && target.contains("limit=200")
+                    && target.contains("limit=1000")
                     && target.contains("Mirror%2Fmedia")
                 {
                     let mut items = Vec::new();
@@ -1882,7 +2098,7 @@ mod tests {
                             items.join(",")
                         ),
                     )
-                } else if method == "GET" && target.contains("limit=200") {
+                } else if method == "GET" && target.contains("limit=1000") {
                     (
                         "200 OK",
                         r#"{"path":"disk:/Mirror","type":"dir","_embedded":{"path":"disk:/Mirror","offset":0,"limit":200,"total":1,"items":[{"path":"disk:/Mirror/media","type":"dir"}]}}"#.to_owned(),
@@ -1963,7 +2179,7 @@ mod tests {
             },
         ];
 
-        // Upload with --workers 1: first file PUTs, second identical-SHA file server-side copies!
+        // Upload with --workers 4 across 2 identical-SHA objects: leader/follower guarantees EXACTLY 1 PUT + 1 server-side copy!
         run_upload_objects_with_disk(
             &disk,
             &objs,
@@ -1978,7 +2194,7 @@ mod tests {
                 lineage_baseline: None,
                 snapshot_dir: None,
                 manifest_sha256: None,
-                workers: 1,
+                workers: 4,
                 server_side_copy: true,
                 apply: true,
             },

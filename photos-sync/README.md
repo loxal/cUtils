@@ -39,6 +39,10 @@ and audit native album membership across repeated syncs.
    alias matching for untitled Google `/direct/` threads and cross-platform
    renames), and optional `verify` report (`partial_preview_blocked` status +
    clean `<= 500`-item UI add batches).
+9. `delta` - Offline diff between a previous and new snapshot manifest showing
+   retained/new/removed objects, SHA-256 server-side-copy savings vs net upload
+   bytes and ETA, and ONLY the albums that actually changed (enriched with
+   `album-registry.json` IDs and preview-filtered `<= 500`-item UI add batches).
 
 ## Quick start
 

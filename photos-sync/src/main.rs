@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 
 use albums::{
     AlbumMappingFile, AlbumRegistry, AlbumStatus, Observation, album_report_from_inventory,
-    album_report_from_manifest, load_preview_ineligible_paths,
+    album_report_from_manifest, compute_manifest_delta, load_preview_ineligible_paths,
 };
 use fs_util::{check_output, external_path, read_external_json, valid_digest, write_json_once};
 use intake::{DEFAULT_MAX_BYTES, DEFAULT_RESERVE_BYTES, IntakeOptions, run_intake};
@@ -158,8 +158,8 @@ enum Command {
         logins: Vec<String>,
         #[arg(long, default_value = "Google Photos Mirror")]
         target_root: String,
-        /// Concurrent folder scan workers (1..=6).
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=6))]
+        /// Concurrent folder scan workers (1..=8).
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=8))]
         workers: u8,
         /// Optionally download and SHA-256-verify N evenly sampled remote objects.
         #[arg(long, default_value_t = 0)]
@@ -209,6 +209,29 @@ enum Command {
         complete: bool,
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Offline diff between previous and current snapshot manifests (net upload bytes, dedup savings, and actionable album changes).
+    Delta {
+        /// Previous verified full snapshot manifest (`yandex-upload-final.json`).
+        #[arg(long)]
+        previous: PathBuf,
+        /// Current prepared full snapshot manifest (`yandex-upload-final.json`).
+        #[arg(long)]
+        current: PathBuf,
+        #[arg(long, default_value = "Google Photos Mirror")]
+        target_root: String,
+        /// Optional persistent album registry for stable Yandex album IDs & semantic titles.
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// Optional `photos-sync verify` report JSON to filter preview-ineligible Motion Photos from UI batches.
+        #[arg(long)]
+        verify_report: Option<PathBuf>,
+        /// Expected upload worker count used for transfer-time estimation (1..=12).
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=12))]
+        workers: u8,
+        /// Optional JSON output path for the delta report.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -525,6 +548,39 @@ fn run() -> Result<ExitCode> {
                 "{exact} exact, {preview_blocked} partial_preview_blocked, out of {} albums",
                 report.albums.len()
             );
+        }
+        Command::Delta {
+            previous,
+            current,
+            target_root,
+            registry,
+            verify_report,
+            workers,
+            output,
+        } => {
+            if let Some(ref out_path) = output {
+                check_output(out_path)?;
+            }
+            let prev: TransferManifest = read_external_json(&previous)?;
+            let curr: TransferManifest = read_external_json(&current)?;
+            let registry: Option<AlbumRegistry> =
+                registry.as_deref().map(read_external_json).transpose()?;
+            let preview_ineligible = match verify_report.as_deref() {
+                Some(p) => load_preview_ineligible_paths(p)?,
+                None => BTreeSet::new(),
+            };
+            let report = compute_manifest_delta(
+                &prev,
+                &curr,
+                registry.as_ref(),
+                &preview_ineligible,
+                &target_root,
+                workers,
+            )?;
+            if let Some(ref out_path) = output {
+                write_json_once(out_path, &report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
     Ok(ExitCode::SUCCESS)

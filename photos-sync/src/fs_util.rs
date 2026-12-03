@@ -251,7 +251,7 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 pub fn hash_reader(reader: &mut impl Read) -> Result<(u64, String)> {
     let mut sha = Sha256::new();
     let mut bytes = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
     loop {
         let count = reader.read(&mut buf)?;
         if count == 0 {

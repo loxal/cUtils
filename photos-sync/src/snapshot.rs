@@ -681,30 +681,85 @@ fn verify_archives_readback(
             .or_default()
             .insert(p.source_path.clone(), (p.bytes, p.sha256.clone()));
     }
-    for (root_idx, root_path) in roots.iter().enumerate() {
-        let stem = root_path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .context("cannot derive archive part stem from root path")?;
-        let part = part_by_stem
-            .get(stem)
-            .with_context(|| format!("part stem {stem} not found in intake ledger"))?;
-        let zip_path = dir.join(&part.basename);
-        let (zip_bytes, zip_sha) = hash_file(&zip_path)?;
-        ensure!(
-            zip_bytes == part.archive_bytes && zip_sha == part.archive_sha256,
-            "archive digest mismatch for {}",
-            part.basename
-        );
-        let zip_members = hash_zip_selected_members(&zip_path)?;
-        let staged = expected_by_root.remove(&root_idx).unwrap_or_default();
-        ensure!(
-            zip_members == staged,
-            "retained ZIP members differ from staged placements for {}",
-            part.basename
-        );
+    struct ArchiveReadbackTask {
+        zip_path: PathBuf,
+        expected_bytes: u64,
+        expected_sha: String,
+        basename: String,
+        staged: BTreeMap<String, (u64, String)>,
+    }
+    let tasks: Vec<ArchiveReadbackTask> = roots
+        .iter()
+        .enumerate()
+        .map(|(root_idx, root_path)| {
+            let stem = root_path
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .context("cannot derive archive part stem from root path")?;
+            let part = part_by_stem
+                .get(stem)
+                .with_context(|| format!("part stem {stem} not found in intake ledger"))?;
+            let zip_path = dir.join(&part.basename);
+            let staged = expected_by_root.remove(&root_idx).unwrap_or_default();
+            Ok(ArchiveReadbackTask {
+                zip_path,
+                expected_bytes: part.archive_bytes,
+                expected_sha: part.archive_sha256.clone(),
+                basename: part.basename.clone(),
+                staged,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(tasks.len())
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(task) = tasks.get(i) else {
+                        break;
+                    };
+                    let check = (|| -> Result<()> {
+                        let (zip_bytes, zip_sha) = hash_file(&task.zip_path)?;
+                        ensure!(
+                            zip_bytes == task.expected_bytes && zip_sha == task.expected_sha,
+                            "archive digest mismatch for {}",
+                            task.basename
+                        );
+                        let zip_members = hash_zip_selected_members(&task.zip_path)?;
+                        ensure!(
+                            zip_members == task.staged,
+                            "retained ZIP members differ from staged placements for {}",
+                            task.basename
+                        );
+                        Ok(())
+                    })();
+                    if let Err(err) = check {
+                        if let Ok(mut slot) = first_err.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
     }
     Ok(())
 }
@@ -770,8 +825,7 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
     let source_sha = sha256_bytes(&source_bytes);
     write_bytes_idempotent(&snap_dir.join("source.json"), &source_bytes)?;
 
-    // Step 2: Physical staging + album marker classification
-    let physical_dir = ensure_private_dir(&snap_dir.join("staged-physical"))?;
+    // Step 2: Classify all files (parallel raw hashing + single-read JSON marker inspection)
     let mut inv_items_by_id: BTreeMap<&str, &inventory::Item> = BTreeMap::new();
     let mut media_info: BTreeMap<(usize, String), (u64, String, Vec<String>)> = BTreeMap::new();
     let mut sidecar_info: BTreeMap<(usize, String), (u64, String, Vec<String>)> = BTreeMap::new();
@@ -811,11 +865,11 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
     let mut media_exts_by_sha: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let mut dirs_per_root: Vec<Vec<String>> = Vec::with_capacity(roots.len());
+    let mut raw_tasks: Vec<(usize, String)> = Vec::new();
     for (root_idx, root_path) in roots.iter().enumerate() {
         let (root_files, root_dirs) = walk_root_entries(root_path)?;
         dirs_per_root.push(root_dirs);
         for rel in root_files {
-            let abs = root_path.join(&rel);
             if let Some((bytes, sha, ids)) = media_info.get(&(root_idx, rel.clone())) {
                 let ext = normalized_media_ext(&rel)?;
                 media_exts_by_sha
@@ -852,79 +906,149 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
                     source_modified_timestamp: None,
                 });
             } else {
-                let (bytes, sha) = hash_file(&abs)?;
-                let mut kind = "raw".to_owned();
-                let lower_name = Path::new(&rel)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if lower_name.ends_with(".json") {
-                    if bytes > MAX_MARKER_BYTES {
-                        *warnings
-                            .entry(
-                                "Oversize unassociated JSON retained without album classification"
-                                    .to_owned(),
-                            )
-                            .or_default() += 1;
-                    } else {
-                        let conventional = is_conventional_album_marker_name(&lower_name);
-                        match fs::read(&abs)
-                            .ok()
-                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                        {
-                            Some(val) if val.is_object() => {
-                                if let Some(title) = album_title(&val, Path::new(&rel)) {
-                                    let dir = Path::new(&rel)
-                                        .parent()
-                                        .and_then(|p| p.to_str())
-                                        .unwrap_or_default()
-                                        .to_owned();
-                                    if !dir.is_empty() {
-                                        kind = "album-marker".to_owned();
-                                        album_markers_by_dir.entry(dir).or_default().push((
-                                            root_idx,
-                                            rel.clone(),
-                                            sha.clone(),
-                                            title.to_owned(),
-                                        ));
+                raw_tasks.push((root_idx, rel));
+            }
+        }
+    }
+
+    // Hash and classify unassociated raw/marker files in parallel (single-read for <=64MiB JSON).
+    if !raw_tasks.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(raw_tasks.len())
+            .max(1);
+        struct RawClassified {
+            idx: usize,
+            placement: Placement,
+            marker: Option<(String, (usize, String, String, String))>,
+            warn_msg: Option<&'static str>,
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<RawClassified>> = std::sync::Mutex::new(Vec::new());
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((root_idx, rel)) = raw_tasks.get(idx) else {
+                            break;
+                        };
+                        let abs = roots[*root_idx].join(rel);
+                        let lower_name = Path::new(rel)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_lowercase();
+                        let work = (|| -> Result<_> {
+                            let mut kind = "raw".to_owned();
+                            let mut marker = None;
+                            let mut warn_msg = None;
+                            let (bytes, sha) = if lower_name.ends_with(".json")
+                                && fs::metadata(&abs)?.len() <= MAX_MARKER_BYTES
+                            {
+                                let data = fs::read(&abs)?;
+                                let b = data.len() as u64;
+                                let s = sha256_bytes(&data);
+                                let conventional = is_conventional_album_marker_name(&lower_name);
+                                match serde_json::from_slice::<Value>(&data).ok() {
+                                    Some(val) if val.is_object() => {
+                                        if let Some(title) = album_title(&val, Path::new(rel)) {
+                                            let dir = Path::new(rel)
+                                                .parent()
+                                                .and_then(|p| p.to_str())
+                                                .unwrap_or_default()
+                                                .to_owned();
+                                            if !dir.is_empty() {
+                                                kind = "album-marker".to_owned();
+                                                marker = Some((
+                                                    dir,
+                                                    (*root_idx, rel.clone(), s.clone(), title.to_owned()),
+                                                ));
+                                            }
+                                        } else if conventional {
+                                            warn_msg = Some(
+                                                "Unrecognized album marker retained without album classification",
+                                            );
+                                        }
                                     }
-                                } else if conventional {
-                                    *warnings
-                                        .entry(
-                                            "Unrecognized album marker retained without album classification"
-                                                .to_owned(),
-                                        )
-                                        .or_default() += 1;
+                                    _ if conventional => {
+                                        warn_msg = Some(
+                                            "Unreadable album marker retained without album classification",
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                                (b, s)
+                            } else {
+                                let (b, s) = hash_file(&abs)?;
+                                if lower_name.ends_with(".json") && b > MAX_MARKER_BYTES {
+                                    warn_msg = Some(
+                                        "Oversize unassociated JSON retained without album classification",
+                                    );
+                                }
+                                (b, s)
+                            };
+                            Ok((
+                                Placement {
+                                    root: *root_idx,
+                                    source_path: rel.clone(),
+                                    kind,
+                                    bytes,
+                                    sha256: sha,
+                                    ids: Vec::new(),
+                                    object: String::new(),
+                                    slot: None,
+                                    identity_resolution: None,
+                                    capture_timestamp: None,
+                                    google_created_timestamp: None,
+                                    source_modified_timestamp: None,
+                                },
+                                marker,
+                                warn_msg,
+                            ))
+                        })();
+                        match work {
+                            Ok((placement, marker, warn_msg)) => {
+                                if let Ok(mut guard) = results.lock() {
+                                    guard.push(RawClassified {
+                                        idx,
+                                        placement,
+                                        marker,
+                                        warn_msg,
+                                    });
                                 }
                             }
-                            _ if conventional => {
-                                *warnings
-                                    .entry(
-                                        "Unreadable album marker retained without album classification"
-                                            .to_owned(),
-                                    )
-                                    .or_default() += 1;
+                            Err(err) => {
+                                if let Ok(mut slot) = first_err.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(err);
+                                }
+                                break;
                             }
-                            _ => {}
                         }
                     }
-                }
-                raw_placements.push(Placement {
-                    root: root_idx,
-                    source_path: rel,
-                    kind,
-                    bytes,
-                    sha256: sha,
-                    ids: Vec::new(),
-                    object: String::new(),
-                    slot: None,
-                    identity_resolution: None,
-                    capture_timestamp: None,
-                    google_created_timestamp: None,
-                    source_modified_timestamp: None,
                 });
             }
+        });
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+        let mut flat = results.into_inner().unwrap_or_default();
+        flat.sort_by_key(|item| item.idx);
+        for item in flat {
+            if let Some((dir, m)) = item.marker {
+                album_markers_by_dir.entry(dir).or_default().push(m);
+            }
+            if let Some(w) = item.warn_msg {
+                *warnings.entry(w.to_owned()).or_default() += 1;
+            }
+            raw_placements.push(item.placement);
         }
     }
 
@@ -937,10 +1061,9 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
         false
     };
 
-    // Assign physical paths and hardlink into staged-physical
+    // Assign physical paths purely in memory (no unused staged-physical hardlink tree).
     raw_placements.sort_by(|a, b| (&a.source_path, a.root).cmp(&(&b.source_path, b.root)));
     let mut bucket_slots: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut physical_objects: BTreeMap<String, ManifestObject> = BTreeMap::new();
 
     for p in &mut raw_placements {
         if p.kind == "media" {
@@ -963,36 +1086,21 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
         } else {
             p.object = format!("metadata/raw/{}/{}", &p.sha256[..2], p.sha256);
         }
-        let src = roots[p.root].join(&p.source_path);
-        let dst = physical_dir.join(&p.object);
-        link_or_copy(&src, &dst)?;
-        physical_objects
-            .entry(p.object.clone())
-            .or_insert_with(|| ManifestObject {
-                path: p.object.clone(),
-                bytes: p.bytes,
-                sha256: p.sha256.clone(),
-            });
     }
 
     let phys_placements_bytes = encode_placements_jsonl(&raw_placements);
-    let phys_placements_path = physical_dir.join("metadata").join("placements.jsonl");
-    fs::create_dir_all(phys_placements_path.parent().unwrap())?;
-    write_bytes_idempotent(&phys_placements_path, &phys_placements_bytes)?;
     let phys_manifest_sha = sha256_bytes(&phys_placements_bytes);
 
-    // Step 3: Project Google Identities (`google-id-and-byte-digest-v1`)
-    let identity_dir = ensure_private_dir(&snap_dir.join("staged-identity"))?;
-    let mut id_placements = raw_placements.clone();
+    // Step 3: Project Google Identities (`google-id-and-byte-digest-v1`) purely in memory
+    let mut id_placements = raw_placements;
     id_placements.sort_by(|a, b| (&a.source_path, a.root).cmp(&(&b.source_path, b.root)));
 
     let mut grouped_provider: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut local_path_instances: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut resolution_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut identity_objects: BTreeMap<String, ManifestObject> = BTreeMap::new();
+    let mut identity_objects: BTreeMap<String, (ManifestObject, PathBuf)> = BTreeMap::new();
 
     for p in &mut id_placements {
-        let old_obj = p.object.clone();
         if p.kind == "media" {
             let unique_ids: BTreeSet<&String> = p.ids.iter().collect();
             ensure!(
@@ -1102,16 +1210,17 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
                 p.source_modified_timestamp = item.source_modified_timestamp;
             }
         }
-        let src = physical_dir.join(&old_obj);
-        let dst = identity_dir.join(&p.object);
-        link_or_copy(&src, &dst)?;
-        identity_objects
-            .entry(p.object.clone())
-            .or_insert_with(|| ManifestObject {
-                path: p.object.clone(),
-                bytes: p.bytes,
-                sha256: p.sha256.clone(),
-            });
+        let src_abs = roots[p.root].join(&p.source_path);
+        identity_objects.entry(p.object.clone()).or_insert_with(|| {
+            (
+                ManifestObject {
+                    path: p.object.clone(),
+                    bytes: p.bytes,
+                    sha256: p.sha256.clone(),
+                },
+                src_abs,
+            )
+        });
     }
 
     // Describe albums (9-language markers + blank-title aliasing)
@@ -1254,8 +1363,10 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
     let mut album_grouped_media = 0usize;
     let mut previous_media_paths_retained = 0usize;
     let mut final_objects_map: BTreeMap<String, ManifestObject> = BTreeMap::new();
+    let mut stage_links: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(identity_objects.len());
+    let mut needed_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
-    for (old_path, obj) in &identity_objects {
+    for (old_path, (obj, src_abs)) in &identity_objects {
         let new_path = if old_path.starts_with("media/") {
             let base = old_path
                 .rsplit('/')
@@ -1294,10 +1405,52 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
                 .is_none(),
             "relayout collision at {new_path}"
         );
-        let src = identity_dir.join(old_path);
         let dst = album_layout_dir.join(&new_path);
-        link_or_copy(&src, &dst)?;
+        if let Some(parent) = dst.parent() {
+            needed_dirs.insert(parent.to_path_buf());
+        }
+        stage_links.push((src_abs.clone(), dst));
         path_remap.insert(old_path.clone(), new_path);
+    }
+
+    // Create all unique staging directories once, then link directly from source roots in parallel.
+    for dir in &needed_dirs {
+        fs::create_dir_all(dir)?;
+    }
+    if !stage_links.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(stage_links.len())
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((src, dst)) = stage_links.get(i) else {
+                            break;
+                        };
+                        if let Err(err) = link_or_copy(src, dst) {
+                            if let Ok(mut slot) = first_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
     }
 
     let mut final_placements = id_placements;

@@ -69,13 +69,12 @@ struct Sidecar {
     times: [Option<i64>; 3],
 }
 
-fn media_hash(path: &Path) -> Result<(u64, String)> {
+fn media_hash_with_buf(path: &Path, buf: &mut [u8]) -> Result<(u64, String)> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut bytes = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let count = file.read(&mut buf)?;
+        let count = file.read(buf)?;
         if count == 0 {
             break;
         }
@@ -427,32 +426,115 @@ fn hash_entries_parallel(
         return Ok(BTreeMap::new());
     }
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
+        .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
         .min(entries.len())
         .max(1);
-    let queue = Mutex::new(entries.iter());
-    let results: Mutex<BTreeMap<(usize, PathBuf), (u64, String)>> = Mutex::new(BTreeMap::new());
+    type HashShard = Vec<((usize, PathBuf), (u64, String))>;
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let shards: Mutex<Vec<HashShard>> = Mutex::new(Vec::new());
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let mut buf = vec![0u8; 512 * 1024];
+                let mut local = Vec::new();
                 loop {
                     if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
                         break;
                     }
-                    let next = {
-                        let Ok(mut q) = queue.lock() else { break };
-                        q.next()
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((root_idx, rel)) = entries.get(idx) else {
+                        break;
                     };
-                    let Some((root_idx, rel)) = next else { break };
                     let full = roots[*root_idx].join(rel);
-                    match media_hash(&full).with_context(|| format!("Hash {}", rel.display())) {
-                        Ok(hashed) => {
-                            if let Ok(mut out) = results.lock() {
-                                out.insert((*root_idx, rel.clone()), hashed);
+                    match media_hash_with_buf(&full, &mut buf)
+                        .with_context(|| format!("Hash {}", rel.display()))
+                    {
+                        Ok(hashed) => local.push(((*root_idx, rel.clone()), hashed)),
+                        Err(err) => {
+                            if let Ok(mut slot) = first_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
                             }
+                            break;
+                        }
+                    }
+                }
+                if !local.is_empty()
+                    && let Ok(mut all) = shards.lock()
+                {
+                    all.push(local);
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    let mut merged = BTreeMap::new();
+    for shard in shards.into_inner().unwrap_or_default() {
+        for (k, v) in shard {
+            merged.insert(k, v);
+        }
+    }
+    Ok(merged)
+}
+
+enum ParsedJsonEntry {
+    Valid {
+        file: Entry,
+        value: Value,
+        hash: String,
+        bytes: u64,
+    },
+    InvalidJson(PathBuf),
+}
+
+fn read_and_parse_jsons_parallel(
+    roots: &[PathBuf],
+    jsons: &[Entry],
+) -> Result<Vec<ParsedJsonEntry>> {
+    if jsons.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(jsons.len())
+        .max(1);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let shards: Mutex<Vec<Vec<(usize, ParsedJsonEntry)>>> = Mutex::new(Vec::new());
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = jsons.get(idx) else {
+                        break;
+                    };
+                    let full = roots[file.root].join(&file.path);
+                    match fs::read(&full).with_context(|| format!("Read {}", file.path.display())) {
+                        Ok(data) => {
+                            let parsed = match serde_json::from_slice::<Value>(&data) {
+                                Ok(value) => ParsedJsonEntry::Valid {
+                                    file: file.clone(),
+                                    value,
+                                    hash: crate::fs_util::hex_lower(&Sha256::digest(&data)),
+                                    bytes: data.len() as u64,
+                                },
+                                Err(_) => ParsedJsonEntry::InvalidJson(file.path.clone()),
+                            };
+                            local.push((idx, parsed));
                         }
                         Err(err) => {
                             if let Ok(mut slot) = first_err.lock()
@@ -464,6 +546,11 @@ fn hash_entries_parallel(
                         }
                     }
                 }
+                if !local.is_empty()
+                    && let Ok(mut all) = shards.lock()
+                {
+                    all.push(local);
+                }
             });
         }
     });
@@ -471,7 +558,14 @@ fn hash_entries_parallel(
     if let Some(err) = first_err.into_inner().ok().flatten() {
         return Err(err);
     }
-    Ok(results.into_inner().unwrap_or_default())
+    let mut flat: Vec<(usize, ParsedJsonEntry)> = shards
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect();
+    flat.sort_by_key(|(idx, _)| *idx);
+    Ok(flat.into_iter().map(|(_, entry)| entry).collect())
 }
 
 pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
@@ -512,17 +606,21 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
     let mut by_media = BTreeMap::<PathBuf, Vec<Sidecar>>::new();
     let mut album_dirs = BTreeMap::<PathBuf, String>::new();
     let mut album_markers = BTreeMap::<PathBuf, Value>::new();
-    for file in jsons {
-        let path = &file.path;
-        let data = fs::read(roots[file.root].join(path))
-            .with_context(|| format!("Read {}", path.display()))?;
-        let value: Value = match serde_json::from_slice(&data) {
-            Ok(value) => value,
-            Err(_) => {
+    let parsed_jsons = read_and_parse_jsons_parallel(&roots, &jsons)?;
+    for parsed in parsed_jsons {
+        let (file, value, hash, bytes) = match parsed {
+            ParsedJsonEntry::Valid {
+                file,
+                value,
+                hash,
+                bytes,
+            } => (file, value, hash, bytes),
+            ParsedJsonEntry::InvalidJson(path) => {
                 issues.insert(format!("Invalid JSON: {}", path.display()));
                 continue;
             }
         };
+        let path = &file.path;
         if !value.is_object() {
             if is_takeout_system_json(path) {
                 continue;
@@ -577,8 +675,8 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             file,
             source_id: photo_id(&value),
             times,
-            hash: crate::fs_util::hex_lower(&Sha256::digest(&data)),
-            bytes: data.len() as u64,
+            hash,
+            bytes,
         });
     }
 

@@ -35,7 +35,7 @@ fn transfer_timeout_for(bytes: u64) -> Duration {
 const PROGRESS_LOG_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const GET_RETRY_DELAYS: [u64; 8] = [2, 4, 8, 16, 32, 60, 60, 60];
-const LIST_PAGE_SIZE: u64 = 200;
+const LIST_PAGE_SIZE: u64 = 1000;
 const LIST_FIELDS: &str = concat!(
     "path,type,size,sha256,resource_id,public_url,public_key,share,",
     "_embedded.path,_embedded.offset,_embedded.limit,_embedded.total,",
@@ -1018,6 +1018,7 @@ impl Disk {
 
     /// Server-side copy (`POST /v1/disk/resources/copy`) for identical-SHA256
     /// deduplication without consuming upload bandwidth.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn copy_resource(
         &self,
         from_remote: &str,
@@ -1025,7 +1026,30 @@ impl Disk {
         bytes: u64,
         sha256: &str,
     ) -> Result<()> {
-        if self.check_object(to_remote, bytes, sha256)? {
+        self.copy_resource_inner(from_remote, to_remote, bytes, sha256, false)
+    }
+
+    /// Server-side copy skipping the redundant pre-transfer `check_object` GET
+    /// when preflight already proved remote absence (`overwrite=false` remains enforced).
+    pub fn copy_resource_missing(
+        &self,
+        from_remote: &str,
+        to_remote: &str,
+        bytes: u64,
+        sha256: &str,
+    ) -> Result<()> {
+        self.copy_resource_inner(from_remote, to_remote, bytes, sha256, true)
+    }
+
+    fn copy_resource_inner(
+        &self,
+        from_remote: &str,
+        to_remote: &str,
+        bytes: u64,
+        sha256: &str,
+        skip_precheck: bool,
+    ) -> Result<()> {
+        if !skip_precheck && self.check_object(to_remote, bytes, sha256)? {
             return Ok(());
         }
         let _ = normalize_disk_path(from_remote)?;
@@ -1077,6 +1101,7 @@ impl Disk {
         bail!("server-side copy target could not be verified after completion")
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn upload(
         &self,
         source: &Path,
@@ -1085,7 +1110,20 @@ impl Disk {
         sha256: &str,
         before_put: impl FnOnce(Option<&str>) -> Result<()>,
     ) -> std::result::Result<(), UploadError> {
-        self.upload_inner(source, remote, bytes, sha256, before_put)
+        self.upload_inner(source, remote, bytes, sha256, before_put, false)
+    }
+
+    /// Upload skipping the redundant pre-transfer `check_object` GET when
+    /// preflight already proved remote absence (`overwrite=false` remains enforced).
+    pub fn upload_missing(
+        &self,
+        source: &Path,
+        remote: &str,
+        bytes: u64,
+        sha256: &str,
+        before_put: impl FnOnce(Option<&str>) -> Result<()>,
+    ) -> std::result::Result<(), UploadError> {
+        self.upload_inner(source, remote, bytes, sha256, before_put, true)
     }
 
     fn upload_inner(
@@ -1095,14 +1133,16 @@ impl Disk {
         bytes: u64,
         sha256: &str,
         before_put: impl FnOnce(Option<&str>) -> Result<()>,
+        skip_precheck: bool,
     ) -> std::result::Result<(), UploadError> {
         let wrap_uncertain = |error: anyhow::Error| UploadError {
             kind: UploadFailureKind::UncertainTransfer,
             error,
         };
-        if self
-            .check_object(remote, bytes, sha256)
-            .map_err(wrap_uncertain)?
+        if !skip_precheck
+            && self
+                .check_object(remote, bytes, sha256)
+                .map_err(wrap_uncertain)?
         {
             return Ok(());
         }
@@ -1834,7 +1874,7 @@ mod tests {
                         "200 OK",
                         r#"{"user":{"login":"tester"},"total_space":10000,"used_space":0,"max_file_size":5000}"#.to_owned(),
                     )
-                } else if method == "GET" && target.contains("limit=200") {
+                } else if method == "GET" && target.contains("limit=1000") {
                     (
                         "200 OK",
                         format!(
