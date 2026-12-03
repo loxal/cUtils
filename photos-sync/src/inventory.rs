@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Inventory {
@@ -69,8 +72,8 @@ struct Sidecar {
 fn media_hash(path: &Path) -> Result<(u64, String)> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
-    let mut bytes = 0;
-    let mut buf = [0; 64 * 1024];
+    let mut bytes = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let count = file.read(&mut buf)?;
         if count == 0 {
@@ -79,7 +82,7 @@ fn media_hash(path: &Path) -> Result<(u64, String)> {
         bytes += count as u64;
         sha.update(&buf[..count]);
     }
-    Ok((bytes, format!("{:x}", sha.finalize())))
+    Ok((bytes, crate::fs_util::hex_lower(&sha.finalize())))
 }
 
 fn name(path: &Path) -> &str {
@@ -88,7 +91,7 @@ fn name(path: &Path) -> &str {
         .unwrap_or_default()
 }
 
-fn is_media(path: &Path) -> bool {
+pub fn is_media(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -162,6 +165,16 @@ fn is_media(path: &Path) -> bool {
             | "iiq"
             | "fff"
             | "rwl"
+    )
+}
+
+fn is_takeout_system_json(path: &Path) -> bool {
+    let lower = name(path).to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "print-subscriptions.json"
+            | "shared_album_comments.json"
+            | "user-generated-memory-titles.json"
     )
 }
 
@@ -266,23 +279,12 @@ fn simple_name(text: &str) -> bool {
         )
 }
 
-fn album_title<'a>(value: &'a Value, path: &Path) -> Option<&'a str> {
+pub fn album_title<'a>(value: &'a Value, path: &Path) -> Option<&'a str> {
     if let Some(album) = value.get("albumData") {
         return album.get("title").and_then(Value::as_str);
     }
     let file = name(path).to_lowercase();
-    let conventional = matches!(
-        file.as_str(),
-        "metadata.json"
-            | "metadaten.json"
-            | "métadonnées.json"
-            | "metadatos.json"
-            | "metadades.json"
-            | "metadati.json"
-            | "metadáta.json"
-            | "метаданные.json"
-            | "метаданни.json"
-    );
+    let conventional = is_conventional_album_marker_name(&file);
     let album_fields = value.get("access").is_some() || value.get("dateRange").is_some();
     if (conventional || album_fields)
         && value.get("photoTakenTime").is_none()
@@ -295,30 +297,72 @@ fn album_title<'a>(value: &'a Value, path: &Path) -> Option<&'a str> {
     }
 }
 
-// Older collision sidecars put the numeric suffix after the extension (a.jpg(1).json).
+pub fn is_conventional_album_marker_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "metadata.json"
+            | "metadaten.json"
+            | "métadonnées.json"
+            | "metadatos.json"
+            | "metadades.json"
+            | "metadati.json"
+            | "metadáta.json"
+            | "метаданные.json"
+            | "метаданни.json"
+    )
+}
+
+fn strip_supplemental_suffix(base: &str) -> Option<&str> {
+    let (before, after) = base.rsplit_once('.')?;
+    if !after.is_empty() && "supplemental-metadata".starts_with(&after.to_ascii_lowercase()) {
+        Some(before)
+    } else {
+        None
+    }
+}
+
+// Collision sidecars put the numeric suffix after the extension or truncated
+// supplemental marker: a.jpg(1).json, a.jpg.supplemental-metadata(1).json,
+// a.jpg.suppl(1).json, or a.jpg.s(1).json.
 fn numbered_name(base: &str) -> Option<String> {
     let (before, digits) = base.strip_suffix(')')?.rsplit_once('(')?;
     if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let before = before
-        .strip_suffix(".supplemental-metadata")
-        .unwrap_or(before);
+    let before = strip_supplemental_suffix(before).unwrap_or(before);
     let (stem, extension) = before.rsplit_once('.')?;
     Some(format!("{stem}({digits}).{extension}"))
+}
+
+fn nfc_key(path: &Path) -> Option<String> {
+    Some(path.to_str()?.nfc().collect())
+}
+
+fn lookup_media_path(
+    candidate: &Path,
+    media: &BTreeMap<PathBuf, Vec<Entry>>,
+    media_nfc: &BTreeMap<String, Vec<PathBuf>>,
+) -> Option<PathBuf> {
+    if media.contains_key(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    let key = nfc_key(candidate)?;
+    let matches = media_nfc.get(&key)?;
+    if matches.len() == 1 {
+        return Some(matches[0].clone());
+    }
+    None
 }
 
 fn media_for_sidecar(
     path: &Path,
     json: &Value,
     media: &BTreeMap<PathBuf, Vec<Entry>>,
+    media_nfc: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Option<PathBuf> {
     let json_base = path.file_stem()?.to_str()?;
     let mut bases = vec![json_base];
-    if let Some((before, after)) = json_base.rsplit_once('.')
-        && !after.is_empty()
-        && "supplemental-metadata".starts_with(after)
-    {
+    if let Some(before) = strip_supplemental_suffix(json_base) {
         bases.push(before);
     }
     // Match exact exported filenames in the same logical directory across all parts.
@@ -329,8 +373,10 @@ fn media_for_sidecar(
             .into_iter()
             .flatten()
         {
-            if simple_name(&candidate) && media.contains_key(&dir.join(&candidate)) {
-                exact.insert(dir.join(candidate));
+            if simple_name(&candidate)
+                && let Some(found) = lookup_media_path(&dir.join(&candidate), media, media_nfc)
+            {
+                exact.insert(found);
             }
         }
     }
@@ -339,13 +385,15 @@ fn media_for_sidecar(
     }
     // A shortened JSON filename is evidence only when its prefix and embedded title agree.
     let title = json.get("title")?.as_str()?;
+    let title_nfc: String = title.nfc().collect();
+    let base_nfc: String = json_base.nfc().collect();
     if exact.is_empty()
         && simple_name(title)
-        && json_base.len() >= 8
-        && title.starts_with(json_base)
-        && media.contains_key(&dir.join(title))
+        && base_nfc.len() >= 8
+        && title_nfc.starts_with(&base_nfc)
+        && let Some(found) = lookup_media_path(&dir.join(title), media, media_nfc)
     {
-        return Some(dir.join(title));
+        return Some(found);
     }
     None
 }
@@ -369,6 +417,61 @@ fn year_folder(dir: &Path) -> bool {
                 | "фото за"
                 | "photos from the year"
         )
+}
+
+fn hash_entries_parallel(
+    roots: &[PathBuf],
+    entries: &[(usize, PathBuf)],
+) -> Result<BTreeMap<(usize, PathBuf), (u64, String)>> {
+    if entries.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .min(entries.len())
+        .max(1);
+    let queue = Mutex::new(entries.iter());
+    let results: Mutex<BTreeMap<(usize, PathBuf), (u64, String)>> = Mutex::new(BTreeMap::new());
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    let next = {
+                        let Ok(mut q) = queue.lock() else { break };
+                        q.next()
+                    };
+                    let Some((root_idx, rel)) = next else { break };
+                    let full = roots[*root_idx].join(rel);
+                    match media_hash(&full).with_context(|| format!("Hash {}", rel.display())) {
+                        Ok(hashed) => {
+                            if let Ok(mut out) = results.lock() {
+                                out.insert((*root_idx, rel.clone()), hashed);
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut slot) = first_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    Ok(results.into_inner().unwrap_or_default())
 }
 
 pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
@@ -399,6 +502,12 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             }
         }
     }
+    let mut media_nfc = BTreeMap::<String, Vec<PathBuf>>::new();
+    for path in media.keys() {
+        if let Some(key) = nfc_key(path) {
+            media_nfc.entry(key).or_default().push(path.clone());
+        }
+    }
     jsons.sort();
     let mut by_media = BTreeMap::<PathBuf, Vec<Sidecar>>::new();
     let mut album_dirs = BTreeMap::<PathBuf, String>::new();
@@ -415,10 +524,13 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             }
         };
         if !value.is_object() {
+            if is_takeout_system_json(path) {
+                continue;
+            }
             issues.insert(format!("Expected JSON object: {}", path.display()));
             continue;
         }
-        let matched_path = media_for_sidecar(path, &value, &media);
+        let matched_path = media_for_sidecar(path, &value, &media, &media_nfc);
         if matched_path.is_none()
             && let Some(title) = album_title(&value, path)
         {
@@ -453,6 +565,9 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             continue;
         }
         let Some(media_path) = matched_path else {
+            if is_takeout_system_json(path) {
+                continue;
+            }
             issues.insert(format!("Unrecognized or unpaired JSON: {}", path.display()));
             continue;
         };
@@ -462,7 +577,7 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             file,
             source_id: photo_id(&value),
             times,
-            hash: format!("{:x}", Sha256::digest(&data)),
+            hash: crate::fs_util::hex_lower(&Sha256::digest(&data)),
             bytes: data.len() as u64,
         });
     }
@@ -476,13 +591,32 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             ));
         }
     }
+
+    // Hash all media entries in parallel before deterministic assembly.
+    let hash_tasks: Vec<(usize, PathBuf)> = media
+        .iter()
+        .flat_map(|(path, entries)| entries.iter().map(move |e| (e.root, path.clone())))
+        .collect();
+    let media_hashes = hash_entries_parallel(&roots, &hash_tasks)?;
+
     let mut items = BTreeMap::<String, Item>::new();
     let mut hashes = BTreeMap::<String, (usize, bool)>::new();
     let mut album_versions = BTreeMap::<(String, String), String>::new();
-    let media_stems: BTreeSet<_> = media
-        .keys()
-        .filter_map(|path| path.file_stem()?.to_str().map(str::to_lowercase))
-        .collect();
+    let mut stems_by_dir = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+    for path in media.keys() {
+        if let (Some(parent), Some(stem)) = (
+            path.parent(),
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_lowercase),
+        ) {
+            stems_by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(stem);
+        }
+    }
+
     for (path, entries) in media {
         let metadata = by_media.remove(&path).unwrap_or_default();
         let parent = path.parent().context("Media has no parent directory")?;
@@ -518,8 +652,10 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
             } else {
                 records.first().copied()
             };
-            let (bytes, hash) = media_hash(&roots[entry.root].join(&path))
-                .with_context(|| format!("Hash {}", path.display()))?;
+            let (bytes, hash) = media_hashes
+                .get(&(entry.root, path.clone()))
+                .cloned()
+                .with_context(|| format!("Missing hash for {}", path.display()))?;
             let source_id = sidecar.and_then(|s| s.source_id.as_deref());
             if sidecar.is_none()
                 && let Some(stem) = path
@@ -535,7 +671,11 @@ pub fn inventory(roots: &[PathBuf]) -> Result<Inventory> {
                 ]
                 .iter()
                 .filter_map(|suffix| stem.strip_suffix(suffix))
-                .any(|base| media_stems.contains(base))
+                .any(|base| {
+                    stems_by_dir
+                        .get(parent)
+                        .is_some_and(|dir_stems| dir_stems.contains(base))
+                })
             {
                 issues.insert(format!("Edited media {} has an apparent original but no metadata to establish membership", path.display()));
             }
@@ -686,7 +826,7 @@ mod tests {
         assert_eq!(cross.metadata_bytes, Some(source_meta.len() as u64));
         assert_eq!(
             cross.metadata_sha256,
-            Some(format!("{:x}", Sha256::digest(&source_meta)))
+            Some(crate::fs_util::hex_lower(&Sha256::digest(&source_meta)))
         );
         assert_eq!(
             cross.metadata.as_deref(),
@@ -695,6 +835,39 @@ mod tests {
         assert!(result.albums[0].members.is_empty());
         assert_eq!(result.albums[1].title, "Summer / Holiday");
         assert_eq!(result.albums[1].members, std::slice::from_ref(&item.id));
+    }
+
+    #[test]
+    fn truncated_supplemental_numbered_sidecars_and_system_jsons_work() {
+        let (_tmp, path) = root();
+        put(&path, "Photos from 2024/long_name(1).jpg", b"img1");
+        put(
+            &path,
+            "Photos from 2024/long_name.jpg.suppl(1).json",
+            &meta("id_suppl1", "long_name(1).jpg"),
+        );
+        put(&path, "Photos from 2024/another(2).png", b"img2");
+        put(
+            &path,
+            "Photos from 2024/another.png.S(2).json",
+            &meta("id_s2", "another(2).png"),
+        );
+        put(&path, "print-subscriptions.json", br#"{"items":[]}"#);
+        put(&path, "shared_album_comments.json", b"[]");
+        put(
+            &path,
+            "user-generated-memory-titles.json",
+            br#"{"titles":[]}"#,
+        );
+        let result = inventory(&[path]).unwrap();
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(result.items.len(), 2);
+        assert!(
+            result
+                .items
+                .iter()
+                .all(|item| item.id.starts_with("google:"))
+        );
     }
 
     #[test]
@@ -868,21 +1041,22 @@ mod tests {
     }
 
     #[test]
-    fn sidecarless_edited_variant_keeps_its_bytes_and_flags_membership() {
+    fn sidecarless_edited_variant_checks_same_directory_stems() {
         let (_tmp, path) = root();
         put(&path, "A/metadata.json", br#"{"title":"A"}"#);
-        put(&path, "Photos from 2023/camera.heic", b"original bytes");
+        put(&path, "A/camera.heic", b"original bytes");
         put(
             &path,
-            "Photos from 2023/camera.heic.supplemental-metadata.json",
+            "A/camera.heic.supplemental-metadata.json",
             &meta("original", "camera.heic"),
         );
         put(&path, "A/camera-edited.jpg", b"edited bytes");
-        put(&path, "A/unrelated-edited.jpg", b"independent bytes");
+        put(&path, "Photos from 2023/other.heic", b"other");
+        put(&path, "A/other-edited.jpg", b"cross dir independent");
         let inv = inventory(&[path]).unwrap();
         assert_eq!(inv.issues.len(), 1);
         assert!(inv.issues[0].contains("camera-edited.jpg"));
-        assert_eq!(inv.items.len(), 3);
+        assert_eq!(inv.items.len(), 4);
     }
 
     #[test]
