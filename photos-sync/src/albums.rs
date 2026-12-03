@@ -637,19 +637,26 @@ pub fn compute_manifest_delta(
     target_root: &str,
     workers: u8,
 ) -> Result<DeltaReport> {
+    ensure!(
+        previous.full_snapshot && current.full_snapshot,
+        "delta requires full snapshot manifests for both --previous and --current"
+    );
     if let Some(reg) = registry {
         ensure!(reg.version == 1, "unsupported album registry version");
     }
     let root = remote_root(target_root)?;
 
     // 1. Object diff & SHA-256 server-side-copy savings estimate
-    let prev_by_path: BTreeMap<&str, (&str, u64)> = previous
+    let prev_by_path: BTreeMap<&str, (String, u64)> = previous
         .objects
         .iter()
-        .map(|o| (o.path.as_str(), (o.sha256.as_str(), o.bytes)))
+        .map(|o| (o.path.as_str(), (o.sha256.to_ascii_lowercase(), o.bytes)))
         .collect();
-    let mut known_shas: BTreeSet<&str> =
-        previous.objects.iter().map(|o| o.sha256.as_str()).collect();
+    let mut known_shas: BTreeSet<String> = previous
+        .objects
+        .iter()
+        .map(|o| o.sha256.to_ascii_lowercase())
+        .collect();
     let curr_paths: BTreeSet<&str> = current.objects.iter().map(|o| o.path.as_str()).collect();
 
     let mut retained_count = 0usize;
@@ -661,20 +668,21 @@ pub fn compute_manifest_delta(
     let mut net_upload_bytes = 0u64;
 
     for obj in &current.objects {
-        if let Some(&(prev_sha, prev_bytes)) = prev_by_path.get(obj.path.as_str())
-            && prev_sha.eq_ignore_ascii_case(&obj.sha256)
-            && prev_bytes == obj.bytes
+        let sha_lower = obj.sha256.to_ascii_lowercase();
+        if let Some((prev_sha, prev_bytes)) = prev_by_path.get(obj.path.as_str())
+            && *prev_sha == sha_lower
+            && *prev_bytes == obj.bytes
         {
             retained_count += 1;
             continue;
         }
         new_count += 1;
         new_total_bytes = new_total_bytes.saturating_add(obj.bytes);
-        if known_shas.contains(obj.sha256.as_str()) {
+        if known_shas.contains(&sha_lower) {
             server_side_copyable_count += 1;
             server_side_copyable_bytes = server_side_copyable_bytes.saturating_add(obj.bytes);
         } else {
-            known_shas.insert(obj.sha256.as_str());
+            known_shas.insert(sha_lower);
             net_upload_count += 1;
             net_upload_bytes = net_upload_bytes.saturating_add(obj.bytes);
         }

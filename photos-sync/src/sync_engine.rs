@@ -1032,6 +1032,7 @@ pub fn run_upload_objects_with_disk(
     if let Some(rid) = root_id {
         disk.check_root(&root, rid)?;
     }
+    let root_guard = Arc::new(RootAttestationGuard::new_fresh());
 
     // Fast empty-root probe when root receipt is supplied and state dir is empty.
     let state_is_empty = state_path.as_deref().is_none_or(|p| {
@@ -1216,7 +1217,6 @@ pub fn run_upload_objects_with_disk(
         deferred: Vec::new(),
     }));
     let cv = Arc::new(Condvar::new());
-    let root_guard = Arc::new(RootAttestationGuard::new_fresh());
     let preflight_receipts = Arc::new(preflight_receipts);
     let failed_folders_arc = Arc::new(failed_folders);
     let disk_ref = disk;

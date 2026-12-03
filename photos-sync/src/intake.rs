@@ -702,11 +702,152 @@ pub fn run_intake(opts: &IntakeOptions) -> Result<(IntakeReport, bool)> {
     Ok((report, ok_to_proceed))
 }
 
+fn existing_ledger_matches(
+    ledger_path: &Path,
+    analyzed: &[AnalyzedArchive],
+    hashed_archives: &[(u64, String)],
+    full_library: bool,
+) -> Result<bool> {
+    if !ledger_path.exists() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(ledger_path)?;
+    let events: Vec<serde_json::Value> = content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let expected_events = 2 + analyzed.len() * 2;
+    if events.len() != expected_events {
+        return Ok(false);
+    }
+    let first = &events[0];
+    if first.get("event").and_then(serde_json::Value::as_str) != Some("delivery_manifest")
+        || first
+            .get("full_library")
+            .and_then(serde_json::Value::as_bool)
+            != Some(full_library)
+        || first
+            .get("full_snapshot")
+            .and_then(serde_json::Value::as_bool)
+            != Some(full_library)
+    {
+        return Ok(false);
+    }
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for (idx, (a, (bytes, sha256))) in analyzed.iter().zip(hashed_archives).enumerate() {
+        let h_ev = &events[1 + idx * 2];
+        let v_ev = &events[2 + idx * 2];
+        if h_ev.get("event").and_then(serde_json::Value::as_str) != Some("archive_hashed")
+            || h_ev.get("basename").and_then(serde_json::Value::as_str) != Some(a.basename.as_str())
+            || h_ev.get("bytes").and_then(serde_json::Value::as_u64) != Some(*bytes)
+            || h_ev.get("sha256").and_then(serde_json::Value::as_str) != Some(sha256.as_str())
+        {
+            return Ok(false);
+        }
+        let Some(verified) = v_ev.get("verified") else {
+            return Ok(false);
+        };
+        if v_ev.get("event").and_then(serde_json::Value::as_str) != Some("verified_part")
+            || v_ev.get("basename").and_then(serde_json::Value::as_str) != Some(a.basename.as_str())
+            || v_ev
+                .get("archive_sha256")
+                .and_then(serde_json::Value::as_str)
+                != Some(sha256.as_str())
+            || verified.get("files").and_then(serde_json::Value::as_u64)
+                != Some(a.selected_files as u64)
+            || verified.get("bytes").and_then(serde_json::Value::as_u64) != Some(a.selected_bytes)
+            || verified
+                .get("receipt_tree_sha256")
+                .and_then(serde_json::Value::as_str)
+                != Some(a.tree_sha256.as_str())
+        {
+            return Ok(false);
+        }
+        total_files += a.selected_files;
+        total_bytes += a.selected_bytes;
+    }
+    let last = &events[events.len() - 1];
+    Ok(
+        last.get("event").and_then(serde_json::Value::as_str) == Some("verified_complete")
+            && last
+                .get("full_library")
+                .and_then(serde_json::Value::as_bool)
+                == Some(full_library)
+            && last.get("parts").and_then(serde_json::Value::as_u64) == Some(analyzed.len() as u64)
+            && last.get("files").and_then(serde_json::Value::as_u64) == Some(total_files as u64)
+            && last
+                .get("verified_payload_bytes")
+                .and_then(serde_json::Value::as_u64)
+                == Some(total_bytes),
+    )
+}
+
 fn write_intake_ledger(
     ledger_path: &Path,
     analyzed: &[AnalyzedArchive],
     full_library: bool,
 ) -> Result<()> {
+    // Hash all archives in parallel first so we can verify idempotent resume
+    // against an existing ledger without clobbering its deterministic SHA-256.
+    let hashed_archives: Vec<(u64, String)> = {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(analyzed.len())
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<(usize, (u64, String))>> =
+            std::sync::Mutex::new(Vec::new());
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(a) = analyzed.get(idx) else {
+                            break;
+                        };
+                        match hash_file(&a.path) {
+                            Ok(pair) => {
+                                if let Ok(mut guard) = results.lock() {
+                                    guard.push((idx, pair));
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut slot) = first_err.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+        let mut pairs = results.into_inner().unwrap_or_default();
+        pairs.sort_by_key(|(idx, _)| *idx);
+        pairs.into_iter().map(|(_, p)| p).collect()
+    };
+
+    if ledger_path.exists() {
+        ensure!(
+            existing_ledger_matches(ledger_path, analyzed, &hashed_archives, full_library)?,
+            "existing intake ledger at {} belongs to a different delivery; choose a new --dest or --ledger path",
+            ledger_path.display()
+        );
+        return Ok(());
+    }
+
     let now = now_iso8601_utc();
     let mut buf = Vec::new();
     {
@@ -723,55 +864,6 @@ fn write_intake_ledger(
             "parts": delivery_parts,
         });
         writeln!(out, "{}", serde_json::to_string(&delivery)?)?;
-
-        // Hash all archives in parallel before emitting ledger lines in deterministic order.
-        let hashed_archives: Vec<(u64, String)> = {
-            let workers = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(4)
-                .min(analyzed.len())
-                .max(1);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let results: std::sync::Mutex<Vec<(usize, (u64, String))>> =
-                std::sync::Mutex::new(Vec::new());
-            let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
-                                break;
-                            }
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(a) = analyzed.get(idx) else {
-                                break;
-                            };
-                            match hash_file(&a.path) {
-                                Ok(pair) => {
-                                    if let Ok(mut guard) = results.lock() {
-                                        guard.push((idx, pair));
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Ok(mut slot) = first_err.lock()
-                                        && slot.is_none()
-                                    {
-                                        *slot = Some(err);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(err) = first_err.into_inner().ok().flatten() {
-                return Err(err);
-            }
-            let mut pairs = results.into_inner().unwrap_or_default();
-            pairs.sort_by_key(|(idx, _)| *idx);
-            pairs.into_iter().map(|(_, p)| p).collect()
-        };
 
         let mut total_files = 0usize;
         let mut total_bytes = 0u64;
@@ -925,13 +1017,14 @@ mod tests {
         );
         assert!(ledger.exists());
 
-        // Re-running skips already-completed part.
+        // Re-running with the same --ledger preserves exact ledger bytes/SHA-256 across resumes!
+        let ledger_before = fs::read(&ledger).unwrap();
         let (rerun, ok) = run_intake(&IntakeOptions {
             dest,
             extract: true,
             max_bytes: DEFAULT_MAX_BYTES,
             reserve_bytes: 0,
-            ledger: None,
+            ledger: Some(ledger.clone()),
             full_library: true,
             archives: vec![z1],
         })
@@ -939,6 +1032,7 @@ mod tests {
         assert!(ok);
         assert_eq!(rerun.previously_completed_parts, 1);
         assert_eq!(rerun.newly_completed_parts, Some(0));
+        assert_eq!(fs::read(&ledger).unwrap(), ledger_before);
     }
 
     #[test]
