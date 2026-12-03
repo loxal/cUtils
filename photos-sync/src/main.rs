@@ -56,7 +56,7 @@ enum Command {
         #[arg(long)]
         ledger: Option<PathBuf>,
         /// Mark the intake ledger as a full library export.
-        #[arg(long, default_value_t = true)]
+        #[arg(long)]
         full_library: bool,
         /// One or more Takeout .zip archive paths.
         #[arg(required = true)]
@@ -328,20 +328,26 @@ fn run() -> Result<ExitCode> {
             apply,
         } => {
             let root = fs_util::remote_root(&target_root)?;
-            let (objects, snapshot_dir) = match (source, manifest) {
+            let (objects, snapshot_dir, manifest_sha256) = match (source, manifest) {
                 (Some(src_path), None) => {
                     let src = read_inventory(&src_path)?;
                     ensure!(
                         src.issues.is_empty(),
                         "resolve the source inventory issues before upload (or use `photos-sync snapshot` for full-tree staging)"
                     );
-                    (build_objects_from_inventory(&src, &root, true)?, None)
+                    (build_objects_from_inventory(&src, &root, true)?, None, None)
                 }
                 (None, Some(man_path)) => {
                     let canonical_man = external_path(&man_path)?;
-                    let man: TransferManifest = read_external_json(&canonical_man)?;
+                    let man_bytes = std::fs::read(&canonical_man)?;
+                    let man_sha = fs_util::sha256_bytes(&man_bytes);
+                    let man: TransferManifest = serde_json::from_slice(&man_bytes)?;
                     let sdir = canonical_man.parent().map(Path::to_path_buf);
-                    (build_objects_from_manifest(&man, &root, true)?, sdir)
+                    (
+                        build_objects_from_manifest(&man, &root, true)?,
+                        sdir,
+                        Some(man_sha),
+                    )
                 }
                 _ => bail!("supply either --source or --manifest"),
             };
@@ -358,6 +364,7 @@ fn run() -> Result<ExitCode> {
                     expect_previous_manifest_sha256,
                     lineage_baseline,
                     snapshot_dir,
+                    manifest_sha256,
                     workers,
                     server_side_copy: !no_server_side_copy,
                     apply,
@@ -373,6 +380,9 @@ fn run() -> Result<ExitCode> {
             sample_downloads,
             output,
         } => {
+            if let Some(ref out_path) = output {
+                check_output(out_path)?;
+            }
             let root = fs_util::remote_root(&target_root)?;
             let objects = match (source, manifest) {
                 (Some(src_path), None) => {
@@ -409,6 +419,9 @@ fn run() -> Result<ExitCode> {
             release_stale,
             output,
         } => {
+            if let Some(ref out) = output {
+                check_output(out)?;
+            }
             let report = run_reconcile(&state_dir, &logins, &target_root, release_stale)?;
             if let Some(ref out) = output {
                 write_json_once(out, &report)?;
@@ -435,9 +448,13 @@ fn run() -> Result<ExitCode> {
             check_output(&output)?;
             let observed: Option<Observation> =
                 observed.as_deref().map(read_external_json).transpose()?;
+            let norm_req_root = fs_util::remote_root(&target_root)?;
             if let Some(observation) = &observed {
                 let norm_obs_root = fs_util::remote_root(&observation.target_root)?;
-                let norm_req_root = fs_util::remote_root(&target_root)?;
+                ensure!(
+                    observation.signed_in != Some(false),
+                    "Yandex observation explicitly reports signed_in=false"
+                );
                 ensure!(
                     login
                         .as_deref()
@@ -448,8 +465,21 @@ fn run() -> Result<ExitCode> {
             }
             let registry: Option<AlbumRegistry> =
                 registry.as_deref().map(read_external_json).transpose()?;
+            if let Some(reg) = &registry {
+                ensure!(reg.version == 1, "unsupported album registry version");
+            }
             let mapping: Option<AlbumMappingFile> =
                 mapping.as_deref().map(read_external_json).transpose()?;
+            if let Some(map) = &mapping {
+                let norm_map_root = fs_util::remote_root(&map.target_root)?;
+                ensure!(
+                    login
+                        .as_deref()
+                        .is_none_or(|l| map.login.eq_ignore_ascii_case(l))
+                        && norm_map_root == norm_req_root,
+                    "album mapping file does not match the requested account and mirror root"
+                );
+            }
             let preview_ineligible = match verify_report.as_deref() {
                 Some(p) => load_preview_ineligible_paths(p)?,
                 None => BTreeSet::new(),

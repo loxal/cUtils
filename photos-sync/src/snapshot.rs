@@ -390,12 +390,35 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
+    let src_len = fs::metadata(src)?.len();
     if dst.exists() {
+        let dst_len = fs::metadata(dst)?.len();
+        ensure!(
+            dst_len == src_len,
+            "existing staged object has mismatched length: {}",
+            dst.display()
+        );
         return Ok(());
     }
     if fs::hard_link(src, dst).is_err() {
-        fs::copy(src, dst)
+        let parent = dst.parent().context("staged object missing parent")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut reader = fs::File::open(src)?;
+        let copied = std::io::copy(&mut reader, tmp.as_file_mut())
             .with_context(|| format!("stage {} -> {}", src.display(), dst.display()))?;
+        ensure!(copied == src_len, "short copy staging {}", dst.display());
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(dst) {
+            Ok(_) => {}
+            Err(err) => {
+                let existing_len = fs::metadata(dst).map_err(|_| err.error)?.len();
+                ensure!(
+                    existing_len == src_len,
+                    "concurrent staged object has mismatched length: {}",
+                    dst.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -478,27 +501,30 @@ fn encode_placements_jsonl(placements: &[Placement]) -> Vec<u8> {
     out
 }
 
-fn walk_root_files(root: &Path) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+fn walk_root_entries(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         for entry in fs::read_dir(root.join(&rel))? {
             let entry = entry?;
             let ty = entry.file_type()?;
             let child = rel.join(entry.file_name());
+            let posix = child
+                .to_str()
+                .context("non-UTF-8 path in Takeout tree")?
+                .replace('\\', "/");
             if ty.is_dir() {
+                dirs.push(posix);
                 stack.push(child);
             } else if ty.is_file() {
-                let posix = child
-                    .to_str()
-                    .context("non-UTF-8 path in Takeout tree")?
-                    .replace('\\', "/");
-                out.push(posix);
+                files.push(posix);
             }
         }
     }
-    out.sort();
-    Ok(out)
+    files.sort();
+    dirs.sort();
+    Ok((files, dirs))
 }
 
 fn resolve_snapshot_roots(opts: &SnapshotOptions, ledger: &ParsedLedger) -> Result<Vec<PathBuf>> {
@@ -572,11 +598,23 @@ fn validate_previous_manifest(path: &Path) -> Result<(TransferManifest, Vec<u8>,
 
 fn verify_tree_hashes_against_ledger(
     roots: &[PathBuf],
+    dirs_per_root: &[Vec<String>],
     placements: &[Placement],
     ledger: &ParsedLedger,
 ) -> Result<()> {
+    ensure!(
+        roots.len() == ledger.parts.len(),
+        "supplied root count ({}) does not match intake ledger part count ({})",
+        roots.len(),
+        ledger.parts.len()
+    );
     let mut by_root: BTreeMap<usize, Vec<(String, i64)>> = BTreeMap::new();
     let mut dirs_by_root: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (r, dirs) in dirs_per_root.iter().enumerate() {
+        for d in dirs {
+            dirs_by_root.entry(r).or_default().insert(d.clone());
+        }
+    }
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     for p in placements {
@@ -601,7 +639,7 @@ fn verify_tree_hashes_against_ledger(
         ledger.total_bytes
     );
 
-    let mut actual_hashes: BTreeSet<String> = BTreeSet::new();
+    let mut actual_hashes: Vec<String> = Vec::with_capacity(roots.len());
     for r in 0..roots.len() {
         let mut entries = by_root.remove(&r).unwrap_or_default();
         if let Some(dirs) = dirs_by_root.remove(&r) {
@@ -609,13 +647,15 @@ fn verify_tree_hashes_against_ledger(
                 entries.push((d, -1));
             }
         }
-        actual_hashes.insert(tree_hash_from_entries(&entries));
+        actual_hashes.push(tree_hash_from_entries(&entries));
     }
-    let expected_hashes: BTreeSet<String> = ledger
+    actual_hashes.sort();
+    let mut expected_hashes: Vec<String> = ledger
         .parts
         .iter()
         .map(|p| p.receipt_tree_sha256.clone())
         .collect();
+    expected_hashes.sort();
     ensure!(
         actual_hashes == expected_hashes,
         "reconstructed tree hashes do not match intake ledger receipt_tree_sha256 values"
@@ -770,8 +810,11 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
         BTreeMap::new();
     let mut media_exts_by_sha: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
+    let mut dirs_per_root: Vec<Vec<String>> = Vec::with_capacity(roots.len());
     for (root_idx, root_path) in roots.iter().enumerate() {
-        for rel in walk_root_files(root_path)? {
+        let (root_files, root_dirs) = walk_root_entries(root_path)?;
+        dirs_per_root.push(root_dirs);
+        for rel in root_files {
             let abs = root_path.join(&rel);
             if let Some((bytes, sha, ids)) = media_info.get(&(root_idx, rel.clone())) {
                 let ext = normalized_media_ext(&rel)?;
@@ -886,7 +929,7 @@ pub fn run_snapshot(opts: &SnapshotOptions) -> Result<SnapshotSummary> {
     }
 
     // Verify intake ledger tree hashes + optional ZIP member readback
-    verify_tree_hashes_against_ledger(&roots, &raw_placements, &ledger)?;
+    verify_tree_hashes_against_ledger(&roots, &dirs_per_root, &raw_placements, &ledger)?;
     let retained_zip_reverified = if let Some(archives_dir) = &opts.archives_dir {
         verify_archives_readback(archives_dir, &roots, &raw_placements, &ledger)?;
         true
@@ -1589,8 +1632,138 @@ mod tests {
 
         // Union with itself must succeed and deduplicate identical paths.
         let union_out = tmp.path().join("expected-retained.json");
-        let u = run_union(&union_out, &[final_path.clone(), final_path]).unwrap();
+        let u = run_union(&union_out, &[final_path.clone(), final_path.clone()]).unwrap();
         assert_eq!(u.objects, manifest.objects.len());
         assert_eq!(u.repeated_paths, manifest.objects.len());
+
+        // Second snapshot with --previous retains prior remote path even if album changes
+        let archives2 = tmp.path().join("archives2");
+        fs::create_dir(&archives2).unwrap();
+        let z2 = archives2.join("takeout-002.zip");
+        {
+            let file = fs::File::create(&z2).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.add_directory("Takeout/Google Photos/EmptyDir/", opts)
+                .unwrap();
+            for (name, data) in [
+                ("Takeout/Google Photos/Summer/p1.jpg", b"photo-one".as_slice()),
+                (
+                    "Takeout/Google Photos/Summer/p1.jpg.supplemental-metadata.json",
+                    br#"{"title":"p1.jpg","url":"https://photos.google.com/photo/gid1","photoTakenTime":{"timestamp":"1700000000"}}"#,
+                ),
+                (
+                    "Takeout/Google Photos/Summer/metadata.json",
+                    br#"{"title":"Summer Trip"}"#,
+                ),
+                ("Takeout/Google Photos/Winter/p1.jpg", b"photo-one"),
+                (
+                    "Takeout/Google Photos/Winter/p1.jpg.supplemental-metadata.json",
+                    br#"{"title":"p1.jpg","url":"https://photos.google.com/photo/gid1","photoTakenTime":{"timestamp":"1700000000"}}"#,
+                ),
+                (
+                    "Takeout/Google Photos/Winter/metadata.json",
+                    br#"{"title":"Winter Trip"}"#,
+                ),
+                ("Takeout/Google Photos/SharedBoth/s.jpg", b"shared-media"),
+                (
+                    "Takeout/Google Photos/SharedBoth/s.jpg.supplemental-metadata.json",
+                    br#"{"title":"s.jpg","url":"https://photos.google.com/photo/gid_shared"}"#,
+                ),
+                (
+                    "Takeout/Google Photos/SharedBoth/metadata.json",
+                    br#"{"title":"Shared A"}"#,
+                ),
+                ("Takeout/Google Photos/SharedBoth2/s.jpg", b"shared-media"),
+                (
+                    "Takeout/Google Photos/SharedBoth2/s.jpg.supplemental-metadata.json",
+                    br#"{"title":"s.jpg","url":"https://photos.google.com/photo/gid_shared"}"#,
+                ),
+                (
+                    "Takeout/Google Photos/SharedBoth2/metadata.json",
+                    br#"{"title":"Shared B"}"#,
+                ),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let parts2 = tmp.path().join("extracted2");
+        let ledger2 = tmp.path().join("intake-ledger-2.jsonl");
+        let (_, ok2) = run_intake(&IntakeOptions {
+            dest: parts2.clone(),
+            extract: true,
+            max_bytes: DEFAULT_MAX_BYTES,
+            reserve_bytes: 0,
+            ledger: Some(ledger2.clone()),
+            full_library: true,
+            archives: vec![z2],
+        })
+        .unwrap();
+        assert!(ok2);
+        let summary2 = run_snapshot(&SnapshotOptions {
+            workspace: ws,
+            ledger: ledger2,
+            parts_dir: Some(parts2),
+            takeout_roots: vec![],
+            full_library: true,
+            previous: Some(final_path),
+            archives_dir: Some(archives2),
+        })
+        .unwrap();
+        let man2: TransferManifest =
+            read_external_json(&PathBuf::from(&summary2.final_manifest)).unwrap();
+        // p1.jpg was in Summer in snapshot 1 -> path retained under media/album/<Summer>/ despite now being in 2 albums!
+        assert_eq!(
+            man2.stats.as_ref().unwrap()["previous_media_paths_retained"],
+            1
+        );
+        // s.jpg is newly in 2 albums -> stays under media/<2hex>/ (not media/album/)
+        let s_sha = sha256_bytes(b"shared-media");
+        assert!(
+            man2.objects
+                .iter()
+                .any(|o| o.sha256 == s_sha && !o.path.starts_with("media/album/"))
+        );
+    }
+
+    #[test]
+    fn union_rejects_conflicting_content_and_prefix_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m1 = tmp.path().join("m1.json");
+        let m2 = tmp.path().join("m2.json");
+        let m3 = tmp.path().join("m3.json");
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        fs::write(
+            &m1,
+            serde_json::to_vec(&json!({
+                "full_snapshot": true,
+                "objects": [{"path": "media/aa/x.jpg", "bytes": 10, "sha256": sha_a}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &m2,
+            serde_json::to_vec(&json!({
+                "full_snapshot": true,
+                "objects": [{"path": "media/aa/x.jpg", "bytes": 10, "sha256": sha_b}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &m3,
+            serde_json::to_vec(&json!({
+                "full_snapshot": true,
+                "objects": [{"path": "media/aa", "bytes": 10, "sha256": sha_a}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(run_union(&tmp.path().join("u1.json"), &[m1.clone(), m2]).is_err());
+        assert!(run_union(&tmp.path().join("u2.json"), &[m1, m3]).is_err());
     }
 }

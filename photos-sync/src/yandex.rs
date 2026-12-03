@@ -21,7 +21,17 @@ use sha2::{Digest, Sha256};
 
 const API: &str = "https://cloud-api.yandex.net/v1/disk";
 const FILE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const MIN_TRANSFER_TIMEOUT_SECS: u64 = 300;
+const CONSERVATIVE_TRANSFER_BPS: u64 = 16 * 1024;
 const STALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn transfer_timeout_for(bytes: u64) -> Duration {
+    let secs = bytes
+        .div_ceil(CONSERVATIVE_TRANSFER_BPS)
+        .max(MIN_TRANSFER_TIMEOUT_SECS)
+        .min(FILE_TIMEOUT.as_secs());
+    Duration::from_secs(secs)
+}
 const PROGRESS_LOG_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const GET_RETRY_DELAYS: [u64; 8] = [2, 4, 8, 16, 32, 60, 60, 60];
@@ -418,8 +428,35 @@ impl<R> StallGuardReader<R> {
 
 impl<R: Read> Read for StallGuardReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let before = Instant::now();
+        if self.transferred < self.total_bytes
+            && before.duration_since(self.last_progress) >= self.stall_timeout
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "transfer stalled for {}s at {}/{} bytes",
+                    self.stall_timeout.as_secs(),
+                    self.transferred,
+                    self.total_bytes
+                ),
+            ));
+        }
         let count = self.inner.read(buf)?;
         let now = Instant::now();
+        if self.transferred < self.total_bytes
+            && now.duration_since(self.last_progress) >= self.stall_timeout
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "transfer stalled for {}s at {}/{} bytes",
+                    self.stall_timeout.as_secs(),
+                    self.transferred,
+                    self.total_bytes
+                ),
+            ));
+        }
         if count > 0 {
             self.transferred = self.transferred.saturating_add(count as u64);
             self.last_progress = now;
@@ -435,18 +472,6 @@ impl<R: Read> Read for StallGuardReader<R> {
                     self.label, self.transferred, self.total_bytes
                 );
             }
-        } else if self.transferred < self.total_bytes
-            && now.duration_since(self.last_progress) >= self.stall_timeout
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "transfer stalled for {}s at {}/{} bytes",
-                    self.stall_timeout.as_secs(),
-                    self.transferred,
-                    self.total_bytes
-                ),
-            ));
         }
         Ok(count)
     }
@@ -458,12 +483,13 @@ fn recorded_upload(
     http: &Client,
     url: Url,
     body: Body,
+    timeout: Duration,
     operation_id: Option<&str>,
     before_put: impl FnOnce(Option<&str>) -> Result<()>,
 ) -> Result<Request> {
     let request = http
         .put(url)
-        .timeout(FILE_TIMEOUT)
+        .timeout(timeout)
         .body(body)
         .build()
         .map_err(reqwest::Error::without_url)?;
@@ -884,8 +910,9 @@ impl Disk {
 
     pub fn verify_download(&self, remote: &str, bytes: u64, sha256: &str) -> Result<()> {
         let (mut url, _) = self.transfer_link(remote, false)?;
+        let timeout = transfer_timeout_for(bytes);
         for _ in 0..5 {
-            let response = send(self.http.get(url).timeout(FILE_TIMEOUT))?;
+            let response = send(self.http.get(url).timeout(timeout))?;
             if response.status().is_redirection() {
                 let location = response
                     .headers()
@@ -1118,6 +1145,7 @@ impl Disk {
             &self.http,
             url,
             Body::sized(guarded_body, bytes),
+            transfer_timeout_for(bytes),
             operation_id.as_deref(),
             before_put,
         )
@@ -1458,19 +1486,31 @@ mod tests {
         .unwrap();
         for id in [Some("example"), None] {
             let mut observed = false;
-            let put = recorded_upload(&client, url.clone(), Body::from("body"), id, |actual| {
-                assert_eq!(actual, id);
-                observed = true;
-                Ok(())
-            })
+            let put = recorded_upload(
+                &client,
+                url.clone(),
+                Body::from("body"),
+                Duration::from_secs(300),
+                id,
+                |actual| {
+                    assert_eq!(actual, id);
+                    observed = true;
+                    Ok(())
+                },
+            )
             .unwrap();
             assert!(observed);
             assert_eq!(put.method(), Method::PUT);
             assert!(!put.headers().contains_key(AUTHORIZATION));
         }
-        let denied = recorded_upload(&client, url, Body::from("body"), None, |_| {
-            bail!("cannot save receipt")
-        });
+        let denied = recorded_upload(
+            &client,
+            url,
+            Body::from("body"),
+            Duration::from_secs(300),
+            None,
+            |_| bail!("cannot save receipt"),
+        );
         assert!(denied.is_err());
     }
 
@@ -1706,6 +1746,176 @@ mod tests {
             disk.operation_status("op-123").unwrap(),
             OperationStatus::Failed
         );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn stall_guard_and_transfer_timeout_scale_and_abort_on_stall() {
+        assert_eq!(transfer_timeout_for(771), Duration::from_secs(300));
+        assert!(transfer_timeout_for(500 * 1024 * 1024) > Duration::from_secs(3600));
+        assert_eq!(transfer_timeout_for(u64::MAX / 2), FILE_TIMEOUT);
+
+        struct SlowReader;
+        impl Read for SlowReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(25));
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let mut guard = StallGuardReader::new(
+            SlowReader,
+            "disk:/Mirror/slow.bin".to_owned(),
+            10,
+            Duration::from_millis(10),
+        );
+        let mut buf = [0u8; 4];
+        let err = guard.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn mock_http_list_audit_mkdir_retry_async_copy_and_download_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/v1/disk");
+        let dl_hop1 = format!("http://{addr}/dl-hop1");
+        let dl_hop2 = format!("http://{addr}/dl-hop2");
+        let op_href = format!("http://{addr}/v1/disk/operations/copy-op-1");
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        let mkdir_attempts = Arc::new(AtomicUsize::new(0));
+        let copy_polls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let mkdir_srv = Arc::clone(&mkdir_attempts);
+        let copy_srv = Arc::clone(&copy_polls);
+        let done_srv = Arc::clone(&done);
+
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if done_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("");
+                let target = parts.get(1).copied().unwrap_or("");
+
+                if method == "GET" && target == "/dl-hop1" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {dl_hop2}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+                if method == "GET" && target == "/dl-hop2" {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+
+                let (status, body) = if method == "GET" && target.starts_with("/v1/disk?fields=") {
+                    (
+                        "200 OK",
+                        r#"{"user":{"login":"tester"},"total_space":10000,"used_space":0,"max_file_size":5000}"#.to_owned(),
+                    )
+                } else if method == "GET" && target.contains("limit=200") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"path":"disk:/Mirror","type":"dir","_embedded":{{"path":"disk:/Mirror","offset":0,"limit":200,"total":2,"items":[{{"path":"disk:/Mirror/ok.jpg","type":"file","size":3,"sha256":"{sha}","preview":"https://p","media_type":"image","mime_type":"image/jpeg"}},{{"path":"disk:/Mirror/shared.mp4","type":"file","size":3,"sha256":"{sha}","public_url":"https://yadi.sk/d/1","media_type":"video","mime_type":"video/mp4"}}]}}}}"#
+                        ),
+                    )
+                } else if method == "PUT" && target.contains("newdir") {
+                    let n = mkdir_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        ("500 Internal Server Error", "{}".to_owned())
+                    } else {
+                        ("201 Created", "{}".to_owned())
+                    }
+                } else if method == "GET" && target.contains("newdir") {
+                    if mkdir_srv.load(Ordering::SeqCst) >= 2 {
+                        (
+                            "200 OK",
+                            r#"{"path":"disk:/Mirror/newdir","type":"dir"}"#.to_owned(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    }
+                } else if method == "POST" && target.contains("/v1/disk/resources/copy") {
+                    (
+                        "202 Accepted",
+                        format!(r#"{{"href":"{op_href}","templated":false}}"#),
+                    )
+                } else if method == "GET" && target.contains("/v1/disk/operations/copy-op-1") {
+                    let p = copy_srv.fetch_add(1, Ordering::SeqCst);
+                    if p == 0 {
+                        ("200 OK", r#"{"status":"in-progress"}"#.to_owned())
+                    } else {
+                        ("200 OK", r#"{"status":"success"}"#.to_owned())
+                    }
+                } else if method == "GET" && target.contains("async-copy.jpg") {
+                    if copy_srv.load(Ordering::SeqCst) >= 2 {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"path":"disk:/Mirror/async-copy.jpg","type":"file","size":3,"sha256":"{sha}"}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    }
+                } else if method == "GET" && target.contains("/v1/disk/resources/download") {
+                    (
+                        "200 OK",
+                        format!(r#"{{"method":"GET","href":"{dl_hop1}","templated":false}}"#),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let disk = Disk::connect_for_test(&base, &["tester".to_owned()], "tok").unwrap();
+        // list_folder strict fails on shared item; list_folder_audit succeeds and preserves preview/shared
+        assert!(disk.list_folder("disk:/Mirror").is_err());
+        let audit = disk.list_folder_audit("disk:/Mirror").unwrap();
+        assert_eq!(audit.files.len(), 2);
+        assert!(audit.files[0].preview.is_some());
+        assert!(audit.files[1].shared && audit.files[1].preview.is_none());
+
+        // ensure_folder_if_missing retries HTTP 500 idempotently
+        disk.ensure_folder_if_missing("disk:/Mirror/newdir")
+            .unwrap();
+        assert_eq!(mkdir_attempts.load(Ordering::SeqCst), 2);
+
+        // async 202 server-side copy polls until success
+        disk.copy_resource("disk:/Mirror/ok.jpg", "disk:/Mirror/async-copy.jpg", 3, sha)
+            .unwrap();
+        assert!(copy_polls.load(Ordering::SeqCst) >= 2);
+
+        // verify_download follows redirect and validates sha256
+        disk.verify_download("disk:/Mirror/ok.jpg", 3, sha).unwrap();
 
         done.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);

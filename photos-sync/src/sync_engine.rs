@@ -91,9 +91,19 @@ pub struct UploadOptions {
     pub expect_previous_manifest_sha256: Option<String>,
     pub lineage_baseline: Option<PathBuf>,
     pub snapshot_dir: Option<PathBuf>,
+    pub manifest_sha256: Option<String>,
     pub workers: u8,
     pub server_side_copy: bool,
     pub apply: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PreviewIneligibleItem {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 pub struct VerifyOptions {
@@ -128,6 +138,8 @@ pub struct VerifyReport {
     pub sampled_downloads_verified: usize,
     pub preview_ineligible_media_count: usize,
     pub preview_ineligible_media: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_ineligible_details: Vec<PreviewIneligibleItem>,
     pub missing_paths: Vec<String>,
     pub extra_paths: Vec<String>,
     pub mismatch_paths: Vec<String>,
@@ -555,11 +567,13 @@ fn plan_object_receipt(
             "upload receipt SHA-256 mismatch at {}",
             path.display()
         );
-        // Honor cached terminal failure or explicit stale release without re-querying expired ops.
+        // Honor cached terminal failure, explicit stale release, or proven pre-connect
+        // failure (zero bytes sent, verified absent on remote) without holding indefinitely.
         if matches!(
             prior.terminal_status.as_deref(),
             Some("failed" | "released_stale")
-        ) {
+        ) || prior.pre_connect_failure == Some(true)
+        {
             continue;
         }
         let status = match prior.operation_id.as_deref() {
@@ -856,6 +870,15 @@ fn write_verified_receipt(
 }
 
 pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Result<()> {
+    let disk = Disk::connect_any(&opts.logins)?;
+    run_upload_objects_with_disk(&disk, objects, opts)
+}
+
+pub fn run_upload_objects_with_disk(
+    disk: &Disk,
+    objects: &[SyncObject],
+    opts: &UploadOptions,
+) -> Result<()> {
     let root = remote_root(&opts.target_root)?;
     let root_receipt = opts
         .root_receipt
@@ -889,12 +912,30 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
         .map(|p| lock_dir(p, true))
         .transpose()?;
 
-    // Optional lineage verification & admission
-    let lineage_transition = if let (Some(snap), Some(prev_sha), Some(snap_dir)) = (
-        opts.expect_snapshot.as_deref(),
-        opts.expect_previous_manifest_sha256.as_deref(),
-        opts.snapshot_dir.as_deref(),
-    ) {
+    // Strict all-or-none lineage validation: partial lineage flags are rejected.
+    let any_lineage_flag =
+        opts.expect_snapshot.is_some() || opts.expect_previous_manifest_sha256.is_some();
+    let lineage_transition = if any_lineage_flag {
+        let snap = opts
+            .expect_snapshot
+            .as_deref()
+            .context("--expect-snapshot is required when lineage flags are used")?;
+        let prev_sha = opts
+            .expect_previous_manifest_sha256
+            .as_deref()
+            .context("--expect-previous-manifest-sha256 is required when lineage flags are used")?;
+        let _baseline = opts
+            .lineage_baseline
+            .as_deref()
+            .context("--lineage-baseline is required when lineage flags are used")?;
+        let snap_dir = opts
+            .snapshot_dir
+            .as_deref()
+            .context("lineage enforcement requires a snapshot --manifest directory")?;
+        let actual_man_sha = opts
+            .manifest_sha256
+            .as_deref()
+            .context("lineage enforcement requires manifest SHA-256")?;
         let prep_path = snap_dir.join("prepared.json");
         let prep: PreparedReceipt = read_external_json(&prep_path)?;
         ensure!(
@@ -902,22 +943,22 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
                 && prep.status == "prepared"
                 && prep.full_snapshot
                 && prep.intake_ledger_sha256 == snap
-                && prep.previous_manifest_sha256.as_deref() == Some(prev_sha),
-            "prepared.json does not match expected snapshot/predecessor"
+                && prep.previous_manifest_sha256.as_deref() == Some(prev_sha)
+                && prep.final_manifest_sha256 == actual_man_sha,
+            "prepared.json does not match loaded manifest SHA-256 or expected snapshot/predecessor"
         );
         let rid = root_id.context("--root-receipt is required for lineage-tracked snapshots")?;
         Some(LineageTransition {
             version: 1,
             snapshot: snap.to_owned(),
             previous_manifest_sha256: prev_sha.to_owned(),
-            final_manifest_sha256: prep.final_manifest_sha256,
+            final_manifest_sha256: actual_man_sha.to_owned(),
             root_id: rid.to_owned(),
         })
     } else {
         None
     };
 
-    let disk = Disk::connect_any(&opts.logins)?;
     if let Some(rid) = root_id {
         disk.check_root(&root, rid)?;
     }
@@ -947,7 +988,7 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
             root_shared: false,
         }
     } else {
-        scan_remote_tree_parallel(&disk, &root, opts.workers, true)?
+        scan_remote_tree_parallel(disk, &root, opts.workers, true)?
     };
 
     let mut existing = 0usize;
@@ -958,7 +999,7 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
 
     for object in objects {
         if let Some(listed) = remote_tree.files.get(&object.remote) {
-            verify_listed_object(&disk, listed, object)?;
+            verify_listed_object(disk, listed, object)?;
             existing += 1;
             verified_by_sha
                 .entry(object.sha256.clone())
@@ -971,7 +1012,7 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
             );
             disk.check_upload_size(object.bytes)?;
             if let Some(state) = state_path.as_deref() {
-                match plan_object_receipt(&disk, state, &opts.receipt_login, root_id, object)? {
+                match plan_object_receipt(disk, state, &opts.receipt_login, root_id, object)? {
                     ReceiptPlan::Put(_, _) => {
                         bytes_to_upload = bytes_to_upload
                             .checked_add(object.bytes)
@@ -1034,27 +1075,29 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
             }
         }
     }
-    let failed_folders = create_missing_folders_parallel(
-        &disk,
-        missing_folders.into_iter().collect(),
-        opts.workers,
-    )?;
+    let failed_folders =
+        create_missing_folders_parallel(disk, missing_folders.into_iter().collect(), opts.workers)?;
 
-    // Dual-lane LPT + album-first scheduling
+    // Dual-lane LPT + album-first scheduling (strictly 1 worker when --workers 1)
     let (large_queue, small_queue) = schedule_ready_objects(&ready);
     let total_workers = usize::from(opts.workers.clamp(1, 12));
-    let large_workers = if large_queue.is_empty() {
-        0
+    let (large_workers, small_workers) = if total_workers == 1 {
+        (0, 0)
     } else {
-        (total_workers / 3).max(1).min(large_queue.len())
-    };
-    let small_workers = if small_queue.is_empty() {
-        0
-    } else {
-        total_workers
-            .saturating_sub(large_workers)
-            .max(1)
-            .min(small_queue.len())
+        let lw = if large_queue.is_empty() {
+            0
+        } else {
+            (total_workers / 3).max(1).min(large_queue.len())
+        };
+        let sw = if small_queue.is_empty() {
+            0
+        } else {
+            total_workers
+                .saturating_sub(lw)
+                .max(1)
+                .min(small_queue.len())
+        };
+        (lw, sw)
     };
 
     let verified_map = Arc::new(Mutex::new(verified_by_sha));
@@ -1064,7 +1107,7 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
         Arc::new(Mutex::new(Vec::new()));
     let failed_folders_arc = Arc::new(failed_folders);
 
-    let disk_ref = &disk;
+    let disk_ref = disk;
     let root_ref = root.as_str();
     let process_queue = |queue: Arc<Mutex<VecDeque<SyncObject>>>, worker_count: usize| {
         thread::scope(|scope| {
@@ -1209,23 +1252,33 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
         });
     };
 
-    // Run both lanes concurrently!
-    thread::scope(|outer| {
-        if large_workers > 0 {
-            let lq = Arc::new(Mutex::new(VecDeque::from(large_queue)));
-            outer.spawn(move || process_queue(lq, large_workers));
+    // Run both lanes concurrently when workers > 1, or strictly sequentially on 1 worker.
+    if total_workers == 1 {
+        let mut combined = VecDeque::with_capacity(large_queue.len() + small_queue.len());
+        combined.extend(large_queue);
+        combined.extend(small_queue);
+        if !combined.is_empty() {
+            process_queue(Arc::new(Mutex::new(combined)), 1);
         }
-        if small_workers > 0 {
-            let sq = Arc::new(Mutex::new(VecDeque::from(small_queue)));
-            outer.spawn(move || process_queue(sq, small_workers));
-        }
-    });
+    } else {
+        thread::scope(|outer| {
+            if large_workers > 0 {
+                let lq = Arc::new(Mutex::new(VecDeque::from(large_queue)));
+                outer.spawn(move || process_queue(lq, large_workers));
+            }
+            if small_workers > 0 {
+                let sq = Arc::new(Mutex::new(VecDeque::from(small_queue)));
+                outer.spawn(move || process_queue(sq, small_workers));
+            }
+        });
+    }
 
-    // End-of-run deferred reconcile & retry passes with exponential backoff (30s, 60s).
+    // End-of-run deferred reconcile & retry passes with exponential backoff.
     let mut pending_deferred = deferred.lock().unwrap().drain(..).collect::<Vec<_>>();
     let mut final_failures: Vec<(String, String)> = Vec::new();
+    let backoff_schedule: [u64; 2] = if cfg!(test) { [0, 0] } else { [30, 60] };
 
-    for backoff_secs in [30u64, 60] {
+    for backoff_secs in backoff_schedule {
         if pending_deferred.is_empty() {
             break;
         }
@@ -1233,7 +1286,9 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
             "deferred_retry_pass count={} backoff_seconds={backoff_secs}",
             pending_deferred.len()
         );
-        thread::sleep(Duration::from_secs(backoff_secs));
+        if backoff_secs > 0 {
+            thread::sleep(Duration::from_secs(backoff_secs));
+        }
         let mut next_deferred = Vec::new();
         for (obj, kind, prev_err) in pending_deferred {
             // Re-ensure folders if needed
@@ -1263,17 +1318,11 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
                     continue;
                 }
             }
-            // Check receipt status; only retry when confirmed failed.
-            match plan_object_receipt(&disk, state, &opts.receipt_login, root_id, &obj) {
+            // Check receipt status; retries confirmed-failed and proven PreConnect attempts.
+            match plan_object_receipt(disk, state, &opts.receipt_login, root_id, &obj) {
                 Ok(ReceiptPlan::Put(attempt, receipt_path)) => {
-                    match upload_one_with_fd_pin(
-                        &disk,
-                        &obj,
-                        &root,
-                        root_id,
-                        attempt,
-                        &receipt_path,
-                    ) {
+                    match upload_one_with_fd_pin(disk, &obj, &root, root_id, attempt, &receipt_path)
+                    {
                         Ok(()) => {
                             write_verified_receipt(
                                 state,
@@ -1287,6 +1336,14 @@ pub fn run_upload_objects(objects: &[SyncObject], opts: &UploadOptions) -> Resul
                             }
                         }
                         Err(uerr) => {
+                            if uerr.kind == UploadFailureKind::PreConnect
+                                && receipt_path.exists()
+                                && let Ok(mut rec) =
+                                    read_external_json::<UploadReceipt>(&receipt_path)
+                            {
+                                rec.pre_connect_failure = Some(true);
+                                let _ = write_json_atomic(&receipt_path, &rec);
+                            }
                             next_deferred.push((obj, uerr.kind, uerr.to_string()));
                         }
                     }
@@ -1350,9 +1407,17 @@ fn finalize_lineage(
 }
 
 pub fn run_verify_objects(objects: &[SyncObject], opts: &VerifyOptions) -> Result<VerifyReport> {
-    let root = remote_root(&opts.target_root)?;
     let disk = Disk::connect_any(&opts.logins)?;
-    let tree = scan_remote_tree_parallel(&disk, &root, opts.workers, false)?;
+    run_verify_objects_with_disk(&disk, objects, opts)
+}
+
+pub fn run_verify_objects_with_disk(
+    disk: &Disk,
+    objects: &[SyncObject],
+    opts: &VerifyOptions,
+) -> Result<VerifyReport> {
+    let root = remote_root(&opts.target_root)?;
+    let tree = scan_remote_tree_parallel(disk, &root, opts.workers, false)?;
 
     let mut expected_dirs: BTreeSet<String> = BTreeSet::new();
     let mut expected_map: BTreeMap<&str, &SyncObject> = BTreeMap::new();
@@ -1376,6 +1441,7 @@ pub fn run_verify_objects(objects: &[SyncObject], opts: &VerifyOptions) -> Resul
     let mut sha256_mismatch = 0usize;
     let mut mismatch_paths = Vec::new();
     let mut preview_ineligible_media = Vec::new();
+    let mut preview_ineligible_details = Vec::new();
     let mut verified_for_sampling: Vec<&SyncObject> = Vec::new();
 
     for obj in objects {
@@ -1383,6 +1449,11 @@ pub fn run_verify_objects(objects: &[SyncObject], opts: &VerifyOptions) -> Resul
             // Flag media files lacking Yandex preview metadata (e.g. Pixel Motion Photo MVIMG_*.MP4)
             if obj.rel_path.starts_with("media/") && listed.preview.is_none() {
                 preview_ineligible_media.push(obj.remote.clone());
+                preview_ineligible_details.push(PreviewIneligibleItem {
+                    path: obj.remote.clone(),
+                    media_type: listed.media_type.clone(),
+                    mime_type: listed.mime_type.clone(),
+                });
             }
             let mut ok = true;
             match listed.size {
@@ -1398,7 +1469,7 @@ pub fn run_verify_objects(objects: &[SyncObject], opts: &VerifyOptions) -> Resul
             }
             let mut remote_sha = listed.sha256.clone();
             if remote_sha.as_deref().is_none_or(str::is_empty)
-                && let Ok(Some((_, fetched_sha))) = disk.fetch_file_digest(&obj.remote)
+                && let Some((_, fetched_sha)) = disk.fetch_file_digest(&obj.remote)?
             {
                 remote_sha = fetched_sha;
             }
@@ -1461,6 +1532,7 @@ pub fn run_verify_objects(objects: &[SyncObject], opts: &VerifyOptions) -> Resul
     }
 
     preview_ineligible_media.sort();
+    preview_ineligible_details.sort_by(|a, b| a.path.cmp(&b.path));
     let exact = !tree.root_missing
         && verified_files == objects.len()
         && missing_paths.is_empty()
@@ -1504,6 +1576,7 @@ pub fn run_verify_objects(objects: &[SyncObject], opts: &VerifyOptions) -> Resul
         sampled_downloads_verified,
         preview_ineligible_media_count: preview_ineligible_media.len(),
         preview_ineligible_media,
+        preview_ineligible_details,
         missing_paths,
         extra_paths,
         mismatch_paths,
@@ -1522,10 +1595,19 @@ pub fn run_reconcile(
     target_root: &str,
     release_stale: bool,
 ) -> Result<ReconcileReport> {
+    let disk = Disk::connect_any(logins)?;
+    run_reconcile_with_disk(&disk, state_dir, target_root, release_stale)
+}
+
+pub fn run_reconcile_with_disk(
+    disk: &Disk,
+    state_dir: &Path,
+    target_root: &str,
+    release_stale: bool,
+) -> Result<ReconcileReport> {
     let state = private_dir(state_dir)?;
     let _lock = lock_dir(&state, release_stale)?;
     let root = remote_root(target_root)?;
-    let disk = Disk::connect_any(logins)?;
     let now = now_unix_secs();
 
     let mut attempt_files = Vec::new();
@@ -1571,6 +1653,7 @@ pub fn run_reconcile(
             .clone()
             .or_else(|| receipt.path.as_ref().map(|p| format!("{root}/{p}")))
             .unwrap_or_default();
+        let has_live_probe_inputs = receipt.bytes.is_some() && !remote.is_empty();
         let remote_exists = if let (Some(bytes), false) = (receipt.bytes, remote.is_empty()) {
             disk.check_object(&remote, bytes, &receipt.sha256)?
         } else {
@@ -1593,7 +1676,8 @@ pub fn run_reconcile(
             })
             .map(|ts| now.saturating_sub(ts));
         let threshold = stale_threshold_seconds(receipt.bytes.unwrap_or(0));
-        let stale = !remote_exists
+        let stale = has_live_probe_inputs
+            && !remote_exists
             && matches!(
                 op_status,
                 OperationStatus::Pending | OperationStatus::Unknown
@@ -1602,6 +1686,7 @@ pub fn run_reconcile(
 
         let action = if remote_exists {
             remote_verified_count += 1;
+            verified_keys.insert(key_prefix.to_owned());
             if release_stale {
                 let verified_path = state.join(format!("{key_prefix}-verified.json"));
                 if !verified_path.exists() {
@@ -1617,12 +1702,21 @@ pub fn run_reconcile(
                 }
             }
             "remote_verified".to_owned()
+        } else if receipt.pre_connect_failure == Some(true) && has_live_probe_inputs {
+            if release_stale {
+                receipt.terminal_status = Some("failed".to_owned());
+                write_json_atomic(&path, &receipt)?;
+            }
+            "pre_connect_retryable".to_owned()
         } else if op_status == OperationStatus::Failed {
             if release_stale {
                 receipt.terminal_status = Some("failed".to_owned());
                 write_json_atomic(&path, &receipt)?;
             }
             "confirmed_failed".to_owned()
+        } else if !has_live_probe_inputs {
+            held_count += 1;
+            "incomplete_receipt_held".to_owned()
         } else if stale {
             stale_count += 1;
             if release_stale {
@@ -1702,5 +1796,291 @@ mod tests {
         assert_eq!(small[0].manifest_index, 3); // album-first
         assert_eq!(small[1].manifest_index, 4); // other media
         assert_eq!(small[2].manifest_index, 0); // metadata last
+    }
+
+    #[test]
+    fn mock_http_upload_dedup_verify_and_reconcile_end_to_end() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = ensure_private_dir(&tmp.path().join("state")).unwrap();
+        let file_a = tmp.path().join("a.jpg");
+        let file_b = tmp.path().join("b.jpg");
+        fs::write(&file_a, b"abc").unwrap();
+        fs::write(&file_b, b"abc").unwrap();
+        let sha = sha256_bytes(b"abc");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/v1/disk");
+        let upload_url = format!("http://{addr}/upload-target/a");
+
+        let uploaded = Arc::new(AtomicUsize::new(0));
+        let copied = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let up_srv = Arc::clone(&uploaded);
+        let cp_srv = Arc::clone(&copied);
+        let done_srv = Arc::clone(&done);
+        let sha_srv = sha.clone();
+
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if done_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if clen > 0 {
+                    let mut body = vec![0u8; clen];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("");
+                let target = parts.get(1).copied().unwrap_or("");
+
+                let (status, body) = if method == "GET" && target.starts_with("/v1/disk?fields=") {
+                    (
+                        "200 OK",
+                        r#"{"user":{"login":"tester"},"total_space":100000,"used_space":0,"max_file_size":50000}"#.to_owned(),
+                    )
+                } else if method == "GET"
+                    && target.contains("limit=200")
+                    && target.contains("Mirror%2Fmedia")
+                {
+                    let mut items = Vec::new();
+                    if up_srv.load(Ordering::SeqCst) > 0 {
+                        items.push(format!(
+                            r#"{{"path":"disk:/Mirror/media/a.jpg","type":"file","size":3,"sha256":"{sha_srv}","preview":"https://p","media_type":"image","mime_type":"image/jpeg"}}"#
+                        ));
+                    }
+                    if cp_srv.load(Ordering::SeqCst) > 0 {
+                        items.push(format!(
+                            r#"{{"path":"disk:/Mirror/media/b.mp4","type":"file","size":3,"sha256":"{sha_srv}","media_type":"video","mime_type":"video/mp4"}}"#
+                        ));
+                    }
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"path":"disk:/Mirror/media","type":"dir","_embedded":{{"path":"disk:/Mirror/media","offset":0,"limit":200,"total":{},"items":[{}]}}}}"#,
+                            items.len(),
+                            items.join(",")
+                        ),
+                    )
+                } else if method == "GET" && target.contains("limit=200") {
+                    (
+                        "200 OK",
+                        r#"{"path":"disk:/Mirror","type":"dir","_embedded":{"path":"disk:/Mirror","offset":0,"limit":200,"total":1,"items":[{"path":"disk:/Mirror/media","type":"dir"}]}}"#.to_owned(),
+                    )
+                } else if method == "GET" && target.contains("/v1/disk/resources/upload") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"method":"PUT","href":"{upload_url}","templated":false,"operation_id":"op-a"}}"#
+                        ),
+                    )
+                } else if method == "PUT" && target == "/upload-target/a" {
+                    up_srv.fetch_add(1, Ordering::SeqCst);
+                    ("201 Created", "{}".to_owned())
+                } else if method == "POST" && target.contains("/v1/disk/resources/copy") {
+                    cp_srv.fetch_add(1, Ordering::SeqCst);
+                    ("201 Created", "{}".to_owned())
+                } else if method == "GET" && target.contains("a.jpg") {
+                    if up_srv.load(Ordering::SeqCst) > 0 {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"path":"disk:/Mirror/media/a.jpg","type":"file","size":3,"sha256":"{sha_srv}"}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    }
+                } else if method == "GET" && target.contains("b.mp4") {
+                    if cp_srv.load(Ordering::SeqCst) > 0 {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"path":"disk:/Mirror/media/b.mp4","type":"file","size":3,"sha256":"{sha_srv}"}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    }
+                } else if method == "GET" && target.contains("stale.json") {
+                    ("404 Not Found", "{}".to_owned())
+                } else if method == "GET" && target.contains("/v1/disk/operations/") {
+                    ("200 OK", r#"{"status":"in-progress"}"#.to_owned())
+                } else if method == "GET" && target.contains("Mirror") {
+                    (
+                        "200 OK",
+                        r#"{"path":"disk:/Mirror","type":"dir"}"#.to_owned(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let disk = Disk::connect_for_test(&base, &["tester".to_owned()], "tok").unwrap();
+        let objs = vec![
+            SyncObject {
+                manifest_index: 0,
+                local: Some(file_a),
+                rel_path: "media/a.jpg".into(),
+                remote: "disk:/Mirror/media/a.jpg".into(),
+                bytes: 3,
+                sha256: sha.clone(),
+            },
+            SyncObject {
+                manifest_index: 1,
+                local: Some(file_b),
+                rel_path: "media/b.mp4".into(),
+                remote: "disk:/Mirror/media/b.mp4".into(),
+                bytes: 3,
+                sha256: sha.clone(),
+            },
+        ];
+
+        // Upload with --workers 1: first file PUTs, second identical-SHA file server-side copies!
+        run_upload_objects_with_disk(
+            &disk,
+            &objs,
+            &UploadOptions {
+                logins: vec!["tester".into()],
+                receipt_login: "tester".into(),
+                target_root: "Mirror".into(),
+                state_dir: Some(state_dir.clone()),
+                root_receipt: None,
+                expect_snapshot: None,
+                expect_previous_manifest_sha256: None,
+                lineage_baseline: None,
+                snapshot_dir: None,
+                manifest_sha256: None,
+                workers: 1,
+                server_side_copy: true,
+                apply: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(uploaded.load(Ordering::SeqCst), 1);
+        assert_eq!(copied.load(Ordering::SeqCst), 1);
+
+        // Verify reports exact=true and proactively flags b.mp4 as preview-ineligible with mime_type
+        let vrep = run_verify_objects_with_disk(
+            &disk,
+            &objs,
+            &VerifyOptions {
+                logins: vec!["tester".into()],
+                target_root: "Mirror".into(),
+                workers: 2,
+                sample_downloads: 0,
+                output: None,
+            },
+        )
+        .unwrap();
+        assert!(vrep.exact);
+        assert_eq!(vrep.verified_files, 2);
+        assert_eq!(
+            vrep.preview_ineligible_media,
+            vec!["disk:/Mirror/media/b.mp4"]
+        );
+        assert_eq!(
+            vrep.preview_ineligible_details[0].mime_type.as_deref(),
+            Some("video/mp4")
+        );
+
+        // Reconcile: stale live-404 receipt gets released, while incomplete receipt without bytes stays held!
+        let stale_rec = state_dir.join("1111-0.json");
+        write_json_once(
+            &stale_rec,
+            &UploadReceipt {
+                root_id: None,
+                path: Some("metadata/stale.json".into()),
+                remote: Some("disk:/Mirror/metadata/stale.json".into()),
+                bytes: Some(100),
+                sha256: sha.clone(),
+                attempt: Some(0),
+                operation_id: Some("op-stale".into()),
+                created_at_utc: Some("2020-01-01T00:00:00Z".into()),
+                terminal_status: None,
+                pre_connect_failure: None,
+            },
+        )
+        .unwrap();
+        let incomplete_rec = state_dir.join("2222-0.json");
+        write_json_once(
+            &incomplete_rec,
+            &UploadReceipt {
+                root_id: None,
+                path: None,
+                remote: None,
+                bytes: None,
+                sha256: sha,
+                attempt: Some(0),
+                operation_id: Some("op-old".into()),
+                created_at_utc: Some("2020-01-01T00:00:00Z".into()),
+                terminal_status: None,
+                pre_connect_failure: None,
+            },
+        )
+        .unwrap();
+        let rrep = run_reconcile_with_disk(&disk, &state_dir, "Mirror", true).unwrap();
+        assert_eq!(rrep.released_count, 1);
+        assert_eq!(rrep.held_count, 1);
+        assert!(
+            rrep.entries
+                .iter()
+                .any(|e| e.action == "incomplete_receipt_held")
+        );
+
+        // Partial lineage flags must be rejected
+        assert!(
+            run_upload_objects_with_disk(
+                &disk,
+                &objs,
+                &UploadOptions {
+                    logins: vec!["tester".into()],
+                    receipt_login: "tester".into(),
+                    target_root: "Mirror".into(),
+                    state_dir: Some(state_dir),
+                    root_receipt: None,
+                    expect_snapshot: Some("a".repeat(64)),
+                    expect_previous_manifest_sha256: None,
+                    lineage_baseline: None,
+                    snapshot_dir: None,
+                    manifest_sha256: None,
+                    workers: 1,
+                    server_side_copy: true,
+                    apply: false,
+                },
+            )
+            .is_err()
+        );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
     }
 }

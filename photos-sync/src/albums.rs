@@ -317,8 +317,15 @@ fn compute_album_report(
     complete: bool,
 ) -> Result<AlbumReport> {
     let managed_prefix = format!("{root}/media/");
+    if let Some(reg) = registry {
+        ensure!(reg.version == 1, "unsupported album registry version");
+    }
     let mut observed_by_id: BTreeMap<&str, &ObservedAlbum> = BTreeMap::new();
     if let Some(obs) = observed {
+        ensure!(
+            obs.signed_in != Some(false),
+            "Yandex observation explicitly reports signed_in=false"
+        );
         for album in &obs.albums {
             ensure!(
                 album.members.iter().all(|member| member
@@ -342,6 +349,7 @@ fn compute_album_report(
     }
 
     let mut matched_observed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut observed_id_claim_count: BTreeMap<String, usize> = BTreeMap::new();
     let mut albums = Vec::with_capacity(specs.len());
     let mut resolved_mappings = Vec::new();
 
@@ -397,6 +405,11 @@ fn compute_album_report(
             remove: Vec::new(),
         };
 
+        if let Some(t) = target.filter(|_| !ambiguous) {
+            matched_observed_ids.insert(t.id.clone());
+            *observed_id_claim_count.entry(t.id.clone()).or_default() += 1;
+        }
+
         if let (Some(dir), Some(id)) = (&spec.source_directory, &delta.id) {
             resolved_mappings.push(DirectoryAlbumMapping {
                 directory: dir.clone(),
@@ -409,7 +422,6 @@ fn compute_album_report(
         } else if ambiguous {
             delta.status = AlbumStatus::Ambiguous;
         } else if let Some(target) = target {
-            matched_observed_ids.insert(target.id.clone());
             let current: BTreeSet<String> =
                 target.members.iter().map(|m| m.path().to_owned()).collect();
             ensure!(
@@ -481,6 +493,18 @@ fn compute_album_report(
             }
         }
         albums.push(delta);
+    }
+
+    // If two distinct source albums claimed the same observed album ID, mark both Ambiguous.
+    for delta in &mut albums {
+        if let Some(ref id) = delta.id
+            && observed_id_claim_count.get(id).copied().unwrap_or(0) > 1
+        {
+            delta.status = AlbumStatus::Ambiguous;
+            delta.add.clear();
+            delta.remove.clear();
+            delta.ui_add_batches.clear();
+        }
     }
 
     let mut target_only = Vec::new();
@@ -706,5 +730,149 @@ mod tests {
         assert_eq!(report.albums[0].status, AlbumStatus::PartialPreviewBlocked);
         assert!(report.albums[0].add.is_empty());
         assert_eq!(report.albums[0].preview_blocked, vec![mp4_path]);
+    }
+
+    #[test]
+    fn manifest_albums_support_mapping_hash_registry_batches_target_only_and_conflict() {
+        use crate::snapshot::ManifestAlbum;
+        let members_505: Vec<String> = (0..505)
+            .map(|i| format!("media/album/h1/{i:04}.jpg"))
+            .collect();
+        let manifest = TransferManifest {
+            kind: None,
+            version: Some(1),
+            full_snapshot: true,
+            projection: None,
+            source_manifest_sha256: None,
+            physical_manifest_sha256: None,
+            identity_manifest_sha256: None,
+            intake_ledger_sha256: None,
+            previous_manifest_sha256: None,
+            source_roots: vec![],
+            working_directory: None,
+            placement_index: None,
+            objects: vec![],
+            albums: vec![
+                ManifestAlbum {
+                    directory: "DirBig".into(),
+                    source_title: Some("Big".into()),
+                    source_titles: vec!["Big".into()],
+                    title: Some("Big".into()),
+                    alias: None,
+                    members: members_505,
+                    markers: vec![],
+                    issues: vec![],
+                },
+                ManifestAlbum {
+                    directory: "DirHash".into(),
+                    source_title: Some("Hashed".into()),
+                    source_titles: vec!["Hashed".into()],
+                    title: Some("Hashed".into()),
+                    alias: None,
+                    members: vec!["media/album/h2/x.jpg".into()],
+                    markers: vec![],
+                    issues: vec![],
+                },
+            ],
+            warnings: BTreeMap::new(),
+            stats: None,
+        };
+        let registry = AlbumRegistry {
+            version: 1,
+            entries: vec![AlbumRegistryEntry {
+                yandex_album_id: "id-hash".into(),
+                source_directory: "OldDirName".into(),
+                takeout_dir_hash: Some(sha256_bytes(b"DirHash")),
+                google_url: None,
+                canonical_title: "Canonical Hash".into(),
+                aliases: vec![],
+                untitled_google_thread: false,
+            }],
+        };
+        let mapping = AlbumMappingFile {
+            login: "sample".into(),
+            target_root: "Mirror".into(),
+            mappings: vec![DirectoryAlbumMapping {
+                directory: "DirBig".into(),
+                album_id: "id-big".into(),
+            }],
+            resource_bindings: vec![],
+        };
+        let obs = Observation {
+            login: "sample".into(),
+            target_root: "Mirror".into(),
+            complete: true,
+            signed_in: Some(true),
+            resources: vec![],
+            albums: vec![
+                ObservedAlbum {
+                    id: "id-big".into(),
+                    title: "Big".into(),
+                    private: Some(true),
+                    managed: true,
+                    members_complete: Some(true),
+                    members: vec![],
+                },
+                ObservedAlbum {
+                    id: "id-hash".into(),
+                    title: "Canonical Hash".into(),
+                    private: Some(true),
+                    managed: true,
+                    members_complete: Some(true),
+                    members: vec![ObservedMember::Path(
+                        "disk:/Mirror/media/album/h2/x.jpg".into(),
+                    )],
+                },
+                ObservedAlbum {
+                    id: "id-extra".into(),
+                    title: "Target Only Album".into(),
+                    private: Some(true),
+                    managed: true,
+                    members_complete: Some(true),
+                    members: vec![],
+                },
+            ],
+        };
+
+        let report = album_report_from_manifest(
+            &manifest,
+            Some(&obs),
+            Some(&registry),
+            Some(&mapping),
+            &BTreeSet::new(),
+            "Mirror",
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.albums[0].status, AlbumStatus::Drift);
+        assert_eq!(report.albums[0].ui_add_batches.len(), 2);
+        assert_eq!(report.albums[0].ui_add_batches[0].len(), 500);
+        assert_eq!(report.albums[0].ui_add_batches[1].len(), 5);
+        assert_eq!(report.albums[1].status, AlbumStatus::Exact);
+        assert_eq!(report.target_only.len(), 1);
+        assert_eq!(report.target_only[0].id, "id-extra");
+
+        // Duplicate ID claim across two source albums marks both Ambiguous
+        let conflicting_map = AlbumMappingFile {
+            login: "sample".into(),
+            target_root: "Mirror".into(),
+            mappings: vec![DirectoryAlbumMapping {
+                directory: "DirBig".into(),
+                album_id: "id-hash".into(),
+            }],
+            resource_bindings: vec![],
+        };
+        let conflict_report = album_report_from_manifest(
+            &manifest,
+            Some(&obs),
+            Some(&registry),
+            Some(&conflicting_map),
+            &BTreeSet::new(),
+            "Mirror",
+            true,
+        )
+        .unwrap();
+        assert_eq!(conflict_report.albums[0].status, AlbumStatus::Ambiguous);
+        assert_eq!(conflict_report.albums[1].status, AlbumStatus::Ambiguous);
     }
 }
