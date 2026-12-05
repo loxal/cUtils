@@ -2,7 +2,7 @@
 
 [package]
 name = "bitwarden-dedup"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 description = "Deduplicate a Bitwarden JSON vault export into an import-ready file while preserving TOTP secrets, FIDO2 credentials, and URI lists"
 license = "MIT"
@@ -27,9 +27,10 @@ url = "2.5"
 # on the raw response body), so the `json` feature is dropped. We're
 # on a current_thread runtime in production, so `rt-multi-thread` is
 # tests-only.
-reqwest = { version = "0.12", default-features = false, features = [
-    "rustls-tls-webpki-roots",
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
     "http2",
+    "form",
 ] }
 tokio = { version = "1", features = [
     "rt",
@@ -66,7 +67,7 @@ rpassword = "7.4"
 
 [dev-dependencies]
 # wiremock provides a hermetic HTTP mock server for the auth + sync
-# integration tests. Pinned >= 0.6 for reqwest 0.12 compatibility.
+# integration tests. Pinned >= 0.6 for async HTTP test compatibility.
 wiremock = "0.6"
 # Multi-threaded runtime is wiremock's default expectation for #[tokio::test];
 # production code uses current_thread.

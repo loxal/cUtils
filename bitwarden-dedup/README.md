@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com> -->
+
 # bitwarden-dedup
 
 Rust CLI that deduplicates a Bitwarden JSON vault export into an import-ready
@@ -20,7 +22,7 @@ FIDO2 credentials, notes, custom fields, and password history.
 > zero network calls, telemetry, update checks, or cloud APIs. The two
 > live-vault binaries (`bitwarden-backup-vault-encrypted`,
 > `bitwarden-backup-vault-decrypted`) speak directly to
-> `https://api.bitwarden.com` (or `.eu`) over rustls + webpki-roots
+> `https://api.bitwarden.com` (or `.eu`) over rustls (aws-lc-rs)
 > using the personal API key in `vault/bitwarden_api_key.env` — no
 > Node.js, no `bw login`, no `BW_SESSION`. The seventh binary,
 > `bitwarden-backup-vault-decrypted-via-bw-cli`, is an **optional**
@@ -101,7 +103,7 @@ just backup-vault-decrypted
 ```
 
 This authenticates against `https://api.bitwarden.com` (or `.eu`) over
-rustls + webpki-roots, prompts for your master password locally,
+rustls (aws-lc-rs), prompts for your master password locally,
 decrypts every cipher field, and writes
 `vault/bitwarden_decrypted-export_<UTC-ts>.json`. No Node.js, no
 `bw login`, no `BW_SESSION`. Skip to Step 3.

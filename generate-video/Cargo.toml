@@ -2,7 +2,7 @@
 
 [package]
 name = "generate-video"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
@@ -10,9 +10,9 @@ publish = false
 base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-gcp_auth = "0.12"
+gcp_auth = { version = "0.12", default-features = false, features = ["aws-lc-rs"] }
 regex = "1"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "charset", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

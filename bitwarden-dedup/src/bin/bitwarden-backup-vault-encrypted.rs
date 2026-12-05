@@ -1,4 +1,4 @@
-// Copyright 2026 Alexander Orlov <alexander.orlov@loxal.net>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! `bitwarden-backup-vault-encrypted` — encrypted backup of a
 //! Bitwarden personal vault via the REST API.
@@ -80,7 +80,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. Build a single reqwest client.
     //
-    //    - rustls-only TLS via webpki-roots (no system-trust ambiguity)
+    //    - rustls-only TLS via aws-lc-rs and rustls-platform-verifier
     //    - https_only refuses any plaintext URL even if a future code
     //      path constructs one
     //    - **redirects disabled**: bitwarden.com / bitwarden.eu never
