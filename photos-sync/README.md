@@ -43,6 +43,14 @@ and audit native album membership across repeated syncs.
    retained/new/removed objects, SHA-256 server-side-copy savings vs net upload
    bytes and ETA, and ONLY the albums that actually changed (enriched with
    `album-registry.json` IDs and preview-filtered `<= 500`-item UI add batches).
+10. `cross-plan` - Provider-neutral, zero-deletion, zero-duplicate album sync
+    planner. Deduplicates source-side master and cross-device re-encode
+    duplicates, preserves all target-only album items, reuses existing items
+    from one or more target library indexes (`inventory` v1 or
+    `cross-media-list-v1`), optionally flags recoverable originals in
+    `--target-trash` (`restore_from_trash_and_add`), fail-closes same-second
+    edited variants and timezone-shifted matches into `needs_review`, and packs
+    verified missing items into size- and count-bounded upload batches.
 
 ## Quick start
 
@@ -100,3 +108,5 @@ photos-sync albums --manifest /private/snapshots/<id>/yandex-upload-final.json \
     incomplete scan or error.
   - `intake`: `0` on success / within limits, `2` on limit/space/validation error.
   - `reconcile`: `0` when 0 receipts remain held, `1` when held receipts remain.
+  - `cross-plan`: `0` when `needs_review == 0`, `1` when ambiguous items require
+    explicit `--include-reviewed-id` / `--skip-reviewed-id` disposition.

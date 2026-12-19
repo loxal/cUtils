@@ -2,11 +2,11 @@
 
 [package]
 name = "photos-sync"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
-description = "Intake, inventory, stage, sync, verify, and audit Google Photos exports against Yandex Disk"
+description = "Intake, inventory, stage, sync, verify, audit, and cross-provider album plan for photo libraries"
 
 [dependencies]
 anyhow = "1"

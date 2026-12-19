@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 mod albums;
+mod cross_sync;
 mod fs_util;
 mod intake;
 mod inventory;
@@ -19,6 +20,10 @@ use clap::{Parser, Subcommand};
 use albums::{
     AlbumMappingFile, AlbumRegistry, AlbumStatus, Observation, album_report_from_inventory,
     album_report_from_manifest, compute_manifest_delta, load_preview_ineligible_paths,
+};
+use cross_sync::{
+    CrossPlanOptions, DEFAULT_MAX_UPLOAD_BATCH_BYTES, DEFAULT_MAX_UPLOAD_BATCH_FILES,
+    DEFAULT_TIMESTAMP_TOLERANCE_SECS, compute_cross_plan, load_media_list,
 };
 use fs_util::{check_output, external_path, read_external_json, valid_digest, write_json_once};
 use intake::{DEFAULT_MAX_BYTES, DEFAULT_RESERVE_BYTES, IntakeOptions, run_intake};
@@ -230,6 +235,39 @@ enum Command {
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=12))]
         workers: u8,
         /// Optional JSON output path for the delta report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Plan a zero-deletion, zero-duplicate cross-provider album sync (dedup source, reuse existing library items, batch missing uploads).
+    CrossPlan {
+        /// Reference source album media list JSON (`cross-media-list-v1` or `photos-sync inventory` v1).
+        #[arg(long)]
+        source: PathBuf,
+        /// Current target album media list JSON (`cross-media-list-v1`).
+        #[arg(long)]
+        target_album: PathBuf,
+        /// One or more target library indexes (`photos-sync inventory` v1 or `cross-media-list-v1`) to reuse existing media without re-uploading.
+        #[arg(long = "target-library")]
+        target_libraries: Vec<PathBuf>,
+        /// Optional target trash/bin index (`cross-media-list-v1`) so recoverable full-res originals can be restored instead of re-uploaded.
+        #[arg(long = "target-trash")]
+        target_trash: Vec<PathBuf>,
+        /// Maximum capture-timestamp difference in seconds for matching transcodes (0..=60).
+        #[arg(long, default_value_t = DEFAULT_TIMESTAMP_TOLERANCE_SECS)]
+        timestamp_tolerance: i64,
+        /// Maximum files packed into each generated upload batch.
+        #[arg(long, default_value_t = DEFAULT_MAX_UPLOAD_BATCH_FILES)]
+        max_upload_batch_files: usize,
+        /// Maximum cumulative bytes packed into each generated upload batch.
+        #[arg(long, default_value_t = DEFAULT_MAX_UPLOAD_BATCH_BYTES)]
+        max_upload_batch_bytes: u64,
+        /// Explicitly promote a reviewed source ID from `needs_review` into `upload_missing` (repeatable).
+        #[arg(long = "include-reviewed-id")]
+        include_reviewed_ids: Vec<String>,
+        /// Explicitly skip a reviewed source ID to prevent uploading a near-duplicate (repeatable).
+        #[arg(long = "skip-reviewed-id")]
+        skip_reviewed_ids: Vec<String>,
+        /// Optional JSON output path for the generated sync plan.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -581,6 +619,54 @@ fn run() -> Result<ExitCode> {
                 write_json_once(out_path, &report)?;
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::CrossPlan {
+            source,
+            target_album,
+            target_libraries,
+            target_trash,
+            timestamp_tolerance,
+            max_upload_batch_files,
+            max_upload_batch_bytes,
+            include_reviewed_ids,
+            skip_reviewed_ids,
+            output,
+        } => {
+            if let Some(ref out_path) = output {
+                check_output(out_path)?;
+            }
+            let src_list = load_media_list(&source)?;
+            let alb_list = load_media_list(&target_album)?;
+            let lib_lists = target_libraries
+                .iter()
+                .map(|p| load_media_list(p))
+                .collect::<Result<Vec<_>>>()?;
+            let trash_lists = target_trash
+                .iter()
+                .map(|p| load_media_list(p))
+                .collect::<Result<Vec<_>>>()?;
+            let report = compute_cross_plan(
+                &src_list,
+                &alb_list,
+                &lib_lists,
+                &trash_lists,
+                &CrossPlanOptions {
+                    timestamp_tolerance_secs: timestamp_tolerance,
+                    max_upload_batch_files,
+                    max_upload_batch_bytes,
+                    include_reviewed_ids: include_reviewed_ids.into_iter().collect(),
+                    skip_reviewed_ids: skip_reviewed_ids.into_iter().collect(),
+                },
+            )?;
+            if let Some(ref out_path) = output {
+                write_json_once(out_path, &report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report.summary)?);
+            return Ok(if report.summary.needs_review == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
         }
     }
     Ok(ExitCode::SUCCESS)
