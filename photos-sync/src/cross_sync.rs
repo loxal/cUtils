@@ -16,6 +16,10 @@ pub const DEFAULT_TIMESTAMP_TOLERANCE_SECS: i64 = 2;
 pub const DEFAULT_MAX_UPLOAD_BATCH_FILES: usize = 20;
 pub const DEFAULT_MAX_UPLOAD_BATCH_BYTES: u64 = 24 * 1024 * 1024;
 
+// Maximum relative aspect-ratio difference allowed when collapsing cross-device
+// re-encodes (for example 2049x1537 vs 2048x1536 has delta ~0.0002).
+const MAX_REENCODE_ASPECT_DELTA: f64 = 0.02;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -217,7 +221,10 @@ pub struct PreservedTargetItem {
 struct NormalizedItem {
     raw: MediaRecord,
     kind: MediaKind,
-    stem: String,
+    /// Conservative stem used for source-side re-encode collapsing (strips `_original` only, never `-edited` or `(N)`).
+    dedup_stem: String,
+    /// Cross-provider matching stem (strips `_original`, `-edited`, and `(N)` copy counters).
+    match_stem: String,
     sha256: Option<String>,
     preferred_copy: bool,
 }
@@ -287,7 +294,7 @@ fn extract_provider_id(raw_id: &str) -> Option<String> {
     }
 }
 
-pub fn normalize_stem(filename: &str) -> String {
+fn base_stem_nfc_lower(filename: &str) -> String {
     let base = Path::new(filename)
         .file_name()
         .and_then(|s| s.to_str())
@@ -296,7 +303,25 @@ pub fn normalize_stem(filename: &str) -> String {
         Some((s, ext)) if !s.is_empty() && ext.len() <= 12 => s,
         _ => base,
     };
-    let mut norm: String = stem.nfc().collect::<String>().trim().to_ascii_lowercase();
+    stem.nfc().collect::<String>().trim().to_ascii_lowercase()
+}
+
+/// Conservative stem for source-side re-encode collapsing: strips only `_original`
+/// so distinct `-edited` variants or `(1)` same-second bursts are never collapsed silently.
+fn normalize_dedup_stem(filename: &str) -> String {
+    let mut norm = base_stem_nfc_lower(filename);
+    while let Some(stripped) = norm.strip_suffix("_original") {
+        let trimmed = stripped.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        norm = trimmed.to_string();
+    }
+    norm
+}
+
+pub fn normalize_stem(filename: &str) -> String {
+    let mut norm = base_stem_nfc_lower(filename);
     loop {
         if let Some(stripped) = norm.strip_suffix("_original") {
             norm = stripped.trim_end().to_string();
@@ -361,7 +386,12 @@ fn normalize_record(raw: MediaRecord) -> Result<NormalizedItem> {
         _ => None,
     };
     let kind = infer_media_kind(raw.media_kind, raw.filename.as_deref());
-    let stem = raw
+    let dedup_stem = raw
+        .filename
+        .as_deref()
+        .map(normalize_dedup_stem)
+        .unwrap_or_default();
+    let match_stem = raw
         .filename
         .as_deref()
         .map(normalize_stem)
@@ -370,7 +400,8 @@ fn normalize_record(raw: MediaRecord) -> Result<NormalizedItem> {
     Ok(NormalizedItem {
         raw,
         kind,
-        stem,
+        dedup_stem,
+        match_stem,
         sha256: sha,
         preferred_copy,
     })
@@ -386,6 +417,30 @@ fn kinds_compatible(a: MediaKind, b: MediaKind) -> bool {
     a == b || a == MediaKind::Unknown || b == MediaKind::Unknown
 }
 
+fn reencode_compatible(a: &NormalizedItem, b: &NormalizedItem) -> bool {
+    // Distinct SHA-256 digests on the same item do not forbid cross-device re-encode
+    // collapsing ONLY when dimensions match closely; if both omit dimensions and carry
+    // differing SHA-256s, keep them separate so Stage 4 can fail-close into needs_review.
+    if let (Some(wa), Some(ha), Some(wb), Some(hb)) =
+        (a.raw.width, a.raw.height, b.raw.width, b.raw.height)
+    {
+        if wa == 0 || ha == 0 || wb == 0 || hb == 0 {
+            return false;
+        }
+        let ra = f64::from(wa) / f64::from(ha);
+        let rb = f64::from(wb) / f64::from(hb);
+        let rel = (ra - rb).abs() / ra.max(rb);
+        if rel > MAX_REENCODE_ASPECT_DELTA {
+            return false;
+        }
+    } else if let (Some(sa), Some(sb)) = (&a.sha256, &b.sha256)
+        && sa != sb
+    {
+        return false;
+    }
+    true
+}
+
 fn format_iso(ts: Option<i64>) -> Option<String> {
     ts.and_then(|t| u64::try_from(t).ok())
         .map(format_unix_iso8601_utc)
@@ -394,12 +449,15 @@ fn format_iso(ts: Option<i64>) -> Option<String> {
 fn deduplicate_source(
     items: Vec<NormalizedItem>,
 ) -> (Vec<NormalizedItem>, Vec<CollapsedDuplicateGroup>) {
-    // Pass 1: collapse exact master_id duplicates.
-    let mut by_master: BTreeMap<String, Vec<NormalizedItem>> = BTreeMap::new();
+    // Pass 1: collapse exact (master_id, media_kind) duplicates so Live Photo stills and videos stay distinct.
+    let mut by_master: BTreeMap<(String, MediaKind), Vec<NormalizedItem>> = BTreeMap::new();
     let mut no_master: Vec<NormalizedItem> = Vec::new();
     for item in items {
         if let Some(master) = item.raw.master_id.as_ref().filter(|m| !m.is_empty()) {
-            by_master.entry(master.clone()).or_default().push(item);
+            by_master
+                .entry((master.clone(), item.kind))
+                .or_default()
+                .push(item);
         } else {
             no_master.push(item);
         }
@@ -425,15 +483,16 @@ fn deduplicate_source(
     }
     after_master.extend(no_master);
 
-    // Pass 2: collapse cross-device re-encodes with identical (capture_timestamp, normalized_stem, media_kind).
+    // Pass 2: collapse cross-device re-encodes sharing (capture_timestamp, conservative dedup_stem, media_kind)
+    // AND compatible aspect ratio / dimensions (never collapsing cropped edits or incompatible orientations).
     let mut by_sig: BTreeMap<(i64, String, MediaKind), Vec<NormalizedItem>> = BTreeMap::new();
     let mut unkeyed: Vec<NormalizedItem> = Vec::new();
     for item in after_master {
         if let Some(ts) = item.raw.capture_timestamp
-            && !item.stem.is_empty()
+            && !item.dedup_stem.is_empty()
         {
             by_sig
-                .entry((ts, item.stem.clone(), item.kind))
+                .entry((ts, item.dedup_stem.clone(), item.kind))
                 .or_default()
                 .push(item);
         } else {
@@ -442,27 +501,40 @@ fn deduplicate_source(
     }
 
     let mut canonical: Vec<NormalizedItem> = Vec::new();
-    for (_, mut group) in by_sig {
-        group.sort_by(|a, b| quality_rank(b).cmp(&quality_rank(a)));
-        let kept = group.remove(0);
-        if !group.is_empty() {
-            let mut merged_ids = Vec::new();
-            let mut merged_reasons = BTreeSet::new();
-            merged_reasons.insert("same_timestamp_stem_and_kind");
-            for dup in group {
-                if let Some((prev_ids, prev_reasons)) = collapsed_by_kept.remove(&dup.raw.id) {
-                    merged_ids.extend(prev_ids);
-                    merged_reasons.extend(prev_reasons);
-                }
-                merged_ids.push(dup.raw.id);
+    for (_, mut bucket) in by_sig {
+        bucket.sort_by(|a, b| quality_rank(b).cmp(&quality_rank(a)));
+        let mut clusters: Vec<Vec<NormalizedItem>> = Vec::new();
+        for item in bucket {
+            if let Some(cluster) = clusters
+                .iter_mut()
+                .find(|c| reencode_compatible(&c[0], &item))
+            {
+                cluster.push(item);
+            } else {
+                clusters.push(vec![item]);
             }
-            let entry = collapsed_by_kept
-                .entry(kept.raw.id.clone())
-                .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-            entry.0.extend(merged_ids);
-            entry.1.extend(merged_reasons);
         }
-        canonical.push(kept);
+        for mut group in clusters {
+            let kept = group.remove(0);
+            if !group.is_empty() {
+                let mut merged_ids = Vec::new();
+                let mut merged_reasons = BTreeSet::new();
+                merged_reasons.insert("same_timestamp_stem_and_kind");
+                for dup in group {
+                    if let Some((prev_ids, prev_reasons)) = collapsed_by_kept.remove(&dup.raw.id) {
+                        merged_ids.extend(prev_ids);
+                        merged_reasons.extend(prev_reasons);
+                    }
+                    merged_ids.push(dup.raw.id);
+                }
+                let entry = collapsed_by_kept
+                    .entry(kept.raw.id.clone())
+                    .or_insert_with(|| (Vec::new(), BTreeSet::new()));
+                entry.0.extend(merged_ids);
+                entry.1.extend(merged_reasons);
+            }
+            canonical.push(kept);
+        }
     }
     canonical.extend(unkeyed);
     canonical.sort_by(|a, b| {
@@ -488,6 +560,13 @@ fn deduplicate_source(
         }
     }
     (canonical, groups)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchTier {
+    ExactShaOrId,
+    TimestampAndStem,
+    NamelessUnambiguous,
 }
 
 struct TargetIndex {
@@ -519,28 +598,39 @@ impl TargetIndex {
         }
     }
 
-    fn pick_best(&self, indices: &[usize]) -> Option<usize> {
-        indices.iter().copied().max_by(|&a, &b| {
-            let ia = &self.items[a];
-            let ib = &self.items[b];
-            ia.preferred_copy
-                .cmp(&ib.preferred_copy)
-                .then_with(|| ia.raw.bytes.unwrap_or(0).cmp(&ib.raw.bytes.unwrap_or(0)))
-                .then_with(|| ib.raw.id.cmp(&ia.raw.id))
-        })
+    fn pick_best(
+        &self,
+        indices: &[usize],
+        src_kind: MediaKind,
+        claimed: &BTreeSet<usize>,
+    ) -> Option<usize> {
+        indices
+            .iter()
+            .copied()
+            .filter(|idx| {
+                !claimed.contains(idx) && kinds_compatible(src_kind, self.items[*idx].kind)
+            })
+            .max_by(|&a, &b| {
+                let ia = &self.items[a];
+                let ib = &self.items[b];
+                let exact_a = ia.kind == src_kind && src_kind != MediaKind::Unknown;
+                let exact_b = ib.kind == src_kind && src_kind != MediaKind::Unknown;
+                exact_a
+                    .cmp(&exact_b)
+                    .then_with(|| ia.preferred_copy.cmp(&ib.preferred_copy))
+                    .then_with(|| ia.raw.bytes.unwrap_or(0).cmp(&ib.raw.bytes.unwrap_or(0)))
+                    .then_with(|| ib.raw.id.cmp(&ia.raw.id))
+            })
     }
 
-    fn match_item(
+    fn match_exact_sha_or_id(
         &self,
         src: &NormalizedItem,
-        tolerance: i64,
-        allow_nameless_ts_match: bool,
-        ts_only_source_count: usize,
+        claimed: &BTreeSet<usize>,
     ) -> Option<(usize, &'static str, Option<i64>)> {
-        // 1. Exact SHA-256
         if let Some(sha) = &src.sha256
             && let Some(idxs) = self.by_sha.get(sha)
-            && let Some(best) = self.pick_best(idxs)
+            && let Some(best) = self.pick_best(idxs, src.kind, claimed)
         {
             let delta = src
                 .raw
@@ -550,9 +640,8 @@ impl TargetIndex {
             return Some((best, "exact_sha256", delta));
         }
 
-        // 2. Exact provider ID
         if let Some(idxs) = self.by_id.get(&src.raw.id)
-            && let Some(best) = self.pick_best(idxs)
+            && let Some(best) = self.pick_best(idxs, src.kind, claimed)
         {
             let delta = src
                 .raw
@@ -561,123 +650,174 @@ impl TargetIndex {
                 .map(|(s, t)| t - s);
             return Some((best, "exact_id", delta));
         }
-
-        let ts = src.raw.capture_timestamp?;
-
-        // 3. Timestamp within +-tolerance + matching normalized stem + compatible media kind
-        if !src.stem.is_empty() {
-            let mut candidates: Vec<(i64, usize)> = Vec::new();
-            for delta in 0..=tolerance {
-                for signed in if delta == 0 {
-                    vec![0]
-                } else {
-                    vec![-delta, delta]
-                } {
-                    if let Some(idxs) = self.by_ts.get(&(ts + signed)) {
-                        for &idx in idxs {
-                            let cand = &self.items[idx];
-                            if !cand.stem.is_empty()
-                                && cand.stem == src.stem
-                                && kinds_compatible(src.kind, cand.kind)
-                            {
-                                candidates.push((signed, idx));
-                            }
-                        }
-                    }
-                }
-            }
-            if !candidates.is_empty() {
-                candidates.sort_by(|&(da, a), &(db, b)| {
-                    da.abs()
-                        .cmp(&db.abs())
-                        .then_with(|| {
-                            self.items[b]
-                                .preferred_copy
-                                .cmp(&self.items[a].preferred_copy)
-                        })
-                        .then_with(|| {
-                            self.items[b]
-                                .raw
-                                .bytes
-                                .unwrap_or(0)
-                                .cmp(&self.items[a].raw.bytes.unwrap_or(0))
-                        })
-                        .then_with(|| self.items[a].raw.id.cmp(&self.items[b].raw.id))
-                });
-                let (delta, best) = candidates[0];
-                return Some((best, "timestamp_and_stem", Some(delta)));
-            }
-        }
-
-        // 4. Target observation without filename (e.g., web album/timeline scrape): match exact timestamp +-1s + media kind
-        if allow_nameless_ts_match && ts_only_source_count == 1 {
-            let nameless_tol = tolerance.min(1);
-            let mut candidates: Vec<(i64, usize)> = Vec::new();
-            for delta in 0..=nameless_tol {
-                for signed in if delta == 0 {
-                    vec![0]
-                } else {
-                    vec![-delta, delta]
-                } {
-                    if let Some(idxs) = self.by_ts.get(&(ts + signed)) {
-                        for &idx in idxs {
-                            let cand = &self.items[idx];
-                            if cand.stem.is_empty() && kinds_compatible(src.kind, cand.kind) {
-                                candidates.push((signed, idx));
-                            }
-                        }
-                    }
-                }
-            }
-            if !candidates.is_empty() {
-                candidates.sort_by(|&(da, a), &(db, b)| {
-                    da.abs()
-                        .cmp(&db.abs())
-                        .then_with(|| {
-                            self.items[b]
-                                .preferred_copy
-                                .cmp(&self.items[a].preferred_copy)
-                        })
-                        .then_with(|| self.items[a].raw.id.cmp(&self.items[b].raw.id))
-                });
-                let (delta, best) = candidates[0];
-                return Some((best, "timestamp_and_kind_nameless_target", Some(delta)));
-            }
-        }
-
         None
     }
 
-    fn same_second_conflicts(&self, src: &NormalizedItem) -> Vec<String> {
+    fn match_timestamp_and_stem(
+        &self,
+        src: &NormalizedItem,
+        tolerance: i64,
+        claimed: &BTreeSet<usize>,
+    ) -> Option<(usize, &'static str, i64)> {
+        let ts = src.raw.capture_timestamp?;
+        if src.match_stem.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<(i64, usize)> = Vec::new();
+        for delta in 0..=tolerance {
+            for signed in if delta == 0 {
+                vec![0]
+            } else {
+                vec![-delta, delta]
+            } {
+                if let Some(idxs) = self.by_ts.get(&(ts + signed)) {
+                    for &idx in idxs {
+                        if claimed.contains(&idx) {
+                            continue;
+                        }
+                        let cand = &self.items[idx];
+                        if !cand.match_stem.is_empty()
+                            && cand.match_stem == src.match_stem
+                            && kinds_compatible(src.kind, cand.kind)
+                        {
+                            candidates.push((signed, idx));
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|&(da, a), &(db, b)| {
+            let ia = &self.items[a];
+            let ib = &self.items[b];
+            let exact_a = ia.kind == src.kind && src.kind != MediaKind::Unknown;
+            let exact_b = ib.kind == src.kind && src.kind != MediaKind::Unknown;
+            da.abs()
+                .cmp(&db.abs())
+                .then_with(|| exact_b.cmp(&exact_a))
+                .then_with(|| ib.preferred_copy.cmp(&ia.preferred_copy))
+                .then_with(|| ib.raw.bytes.unwrap_or(0).cmp(&ia.raw.bytes.unwrap_or(0)))
+                .then_with(|| ia.raw.id.cmp(&ib.raw.id))
+        });
+        let (delta, best) = candidates[0];
+        Some((best, "timestamp_and_stem", delta))
+    }
+
+    /// Unambiguous nameless match: allows matching when one side lacks a filename
+    /// ONLY if both sides have exactly one compatible item in the `[ts - tol, ts + tol]`
+    /// window, exact known media kinds match (or exact `ts` when Unknown), and no
+    /// conflicting named target exists in the same window.
+    fn match_nameless_unambiguous(
+        &self,
+        src: &NormalizedItem,
+        tolerance: i64,
+        source_window_count: usize,
+        claimed: &BTreeSet<usize>,
+    ) -> Option<(usize, &'static str, i64)> {
+        if source_window_count != 1 {
+            return None;
+        }
+        let ts = src.raw.capture_timestamp?;
+        let nameless_tol = tolerance.min(1);
+        let mut eligible: Vec<(i64, usize)> = Vec::new();
+        let mut any_conflicting_named = false;
+
+        for signed in -nameless_tol..=nameless_tol {
+            if let Some(idxs) = self.by_ts.get(&(ts + signed)) {
+                for &idx in idxs {
+                    let cand = &self.items[idx];
+                    if !kinds_compatible(src.kind, cand.kind) {
+                        continue;
+                    }
+                    // If a named target with a DIFFERENT stem sits in this exact window, refuse
+                    // to guess onto a nameless copy (e.g. merged Takeout + web scrape).
+                    if !src.match_stem.is_empty()
+                        && !cand.match_stem.is_empty()
+                        && cand.match_stem != src.match_stem
+                    {
+                        any_conflicting_named = true;
+                        continue;
+                    }
+                    if claimed.contains(&idx) {
+                        continue;
+                    }
+                    // Require at least one side to be nameless.
+                    let one_side_nameless = src.match_stem.is_empty() || cand.match_stem.is_empty();
+                    if !one_side_nameless {
+                        continue;
+                    }
+                    // For Unknown media kind on either side, restrict to exact second (delta == 0).
+                    if (src.kind == MediaKind::Unknown || cand.kind == MediaKind::Unknown)
+                        && signed != 0
+                    {
+                        continue;
+                    }
+                    eligible.push((signed, idx));
+                }
+            }
+        }
+
+        if any_conflicting_named || eligible.len() != 1 {
+            return None;
+        }
+        let (delta, best) = eligible[0];
+        let label = if self.items[best].match_stem.is_empty() {
+            "timestamp_and_kind_nameless_target"
+        } else {
+            "timestamp_and_kind_nameless_source"
+        };
+        Some((best, label, delta))
+    }
+
+    fn nearby_conflicts(&self, src: &NormalizedItem, tolerance: i64) -> Vec<String> {
         let Some(ts) = src.raw.capture_timestamp else {
             return Vec::new();
         };
         let mut out = BTreeSet::new();
-        if let Some(idxs) = self.by_ts.get(&ts) {
-            for &idx in idxs {
-                out.insert(self.items[idx].raw.id.clone());
+        for signed in -tolerance..=tolerance {
+            if let Some(idxs) = self.by_ts.get(&(ts + signed)) {
+                for &idx in idxs {
+                    let cand = &self.items[idx];
+                    // Flag exact-second collisions of any kind, or within +-tolerance when
+                    // compatible kind AND either stems match or one side is nameless.
+                    if signed == 0
+                        || (kinds_compatible(src.kind, cand.kind)
+                            && (src.match_stem.is_empty()
+                                || cand.match_stem.is_empty()
+                                || cand.match_stem == src.match_stem))
+                    {
+                        out.insert(cand.raw.id.clone());
+                    }
+                }
             }
         }
         out.into_iter().collect()
     }
 
-    fn timezone_shift_conflicts(&self, src: &NormalizedItem) -> Vec<String> {
+    fn timezone_shift_conflicts(&self, src: &NormalizedItem, tolerance: i64) -> Vec<String> {
         let Some(ts) = src.raw.capture_timestamp else {
             return Vec::new();
         };
-        if src.stem.is_empty() {
+        if src.match_stem.is_empty() {
             return Vec::new();
         }
         let mut out = BTreeSet::new();
-        for hours in -12i64..=12i64 {
-            if hours == 0 {
+        // Cover all real-world UTC offsets from -12:00 to +14:00 in 15-minute increments
+        // (including UTC+5:30, UTC+5:45, UTC+9:30, UTC+13:00, UTC+14:00).
+        for quarter_hours in -48i64..=56i64 {
+            if quarter_hours == 0 {
                 continue;
             }
-            for jitter in -1i64..=1i64 {
-                if let Some(idxs) = self.by_ts.get(&(ts + hours * 3600 + jitter)) {
+            let shift = quarter_hours * 900;
+            for jitter in -tolerance..=tolerance {
+                if let Some(idxs) = self.by_ts.get(&(ts + shift + jitter)) {
                     for &idx in idxs {
                         let cand = &self.items[idx];
-                        if cand.stem == src.stem && kinds_compatible(src.kind, cand.kind) {
+                        if cand.match_stem == src.match_stem
+                            && kinds_compatible(src.kind, cand.kind)
+                        {
                             out.insert(cand.raw.id.clone());
                         }
                     }
@@ -686,6 +826,75 @@ impl TargetIndex {
         }
         out.into_iter().collect()
     }
+}
+
+fn count_source_window(
+    canonical: &[NormalizedItem],
+    by_ts: &BTreeMap<i64, Vec<usize>>,
+    ts: i64,
+    kind: MediaKind,
+    window_tol: i64,
+) -> usize {
+    let mut count = 0usize;
+    for signed in -window_tol..=window_tol {
+        if let Some(idxs) = by_ts.get(&(ts + signed)) {
+            for &idx in idxs {
+                if kinds_compatible(kind, canonical[idx].kind) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn find_unclaimed_album_for_library_item(
+    src: &NormalizedItem,
+    lib_target: &NormalizedItem,
+    album_index: &TargetIndex,
+    claimed_album: &BTreeSet<usize>,
+    source_window_count: usize,
+) -> Option<(usize, &'static str, Option<i64>)> {
+    // 1. Exact provider ID match (with transitive media_kind check against BOTH src and lib_target).
+    if let Some(idxs) = album_index.by_id.get(&lib_target.raw.id) {
+        let filtered: Vec<usize> = idxs
+            .iter()
+            .copied()
+            .filter(|&i| {
+                !claimed_album.contains(&i)
+                    && kinds_compatible(src.kind, album_index.items[i].kind)
+                    && kinds_compatible(lib_target.kind, album_index.items[i].kind)
+            })
+            .collect();
+        if let Some(best) = album_index.pick_best(&filtered, src.kind, claimed_album) {
+            return Some((best, "library_id_in_target_album", Some(0)));
+        }
+    }
+
+    // 2. Unambiguous exact-second nameless album match (strictly checking src.kind, lib_target.kind,
+    // unclaimed status, and both source & target uniqueness!).
+    if source_window_count == 1
+        && let Some(ts) = lib_target.raw.capture_timestamp
+        && let Some(idxs) = album_index.by_ts.get(&ts)
+    {
+        let mut eligible = Vec::new();
+        for &alb_idx in idxs {
+            if claimed_album.contains(&alb_idx) {
+                continue;
+            }
+            let alb = &album_index.items[alb_idx];
+            if alb.match_stem.is_empty()
+                && kinds_compatible(src.kind, alb.kind)
+                && kinds_compatible(lib_target.kind, alb.kind)
+            {
+                eligible.push(alb_idx);
+            }
+        }
+        if eligible.len() == 1 {
+            return Some((eligible[0], "library_timestamp_in_target_album", Some(0)));
+        }
+    }
+    None
 }
 
 pub fn compute_cross_plan(
@@ -749,7 +958,6 @@ pub fn compute_cross_plan(
     }
     let trash_index = TargetIndex::build(trash_items);
 
-    // Count canonical source items per exact capture second so nameless-target matching stays unambiguous.
     let mut source_by_ts: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for (idx, item) in canonical.iter().enumerate() {
         if let Some(ts) = item.raw.capture_timestamp {
@@ -757,135 +965,219 @@ pub fn compute_cross_plan(
         }
     }
 
-    let mut matched_album_indices: BTreeSet<usize> = BTreeSet::new();
-    let mut matched_source_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut claimed_album: BTreeSet<usize> = BTreeSet::new();
+    let mut claimed_library: BTreeSet<usize> = BTreeSet::new();
+    let mut claimed_trash: BTreeSet<usize> = BTreeSet::new();
+    let mut matched_source: BTreeSet<usize> = BTreeSet::new();
+
     let mut already_in_target_album: Vec<MatchedPlanItem> = Vec::new();
     let mut add_existing_to_album: Vec<MatchedPlanItem> = Vec::new();
     let mut restore_from_trash_and_add: Vec<MatchedPlanItem> = Vec::new();
-    let mut remaining_indices: Vec<usize> = Vec::new();
 
-    for (idx, src) in canonical.iter().enumerate() {
-        let same_ts_count = src
-            .raw
-            .capture_timestamp
-            .and_then(|ts| source_by_ts.get(&ts))
-            .map_or(1, Vec::len);
+    let nameless_tol = opts.timestamp_tolerance_secs.min(1);
 
-        // First check target album directly (preferring stem-backed matches, or nameless UI matches when unambiguous).
-        if let Some((alb_idx, matched_by, delta)) =
-            album_index.match_item(src, opts.timestamp_tolerance_secs, true, same_ts_count)
-        {
-            matched_album_indices.insert(alb_idx);
-            matched_source_indices.insert(idx);
-            let target = &album_index.items[alb_idx];
-            already_in_target_album.push(MatchedPlanItem {
-                source_id: src.raw.id.clone(),
-                source_filename: src.raw.filename.clone(),
-                media_kind: src.kind,
-                capture_timestamp: src.raw.capture_timestamp,
-                capture_iso_utc: format_iso(src.raw.capture_timestamp),
-                target_id: target.raw.id.clone(),
-                target_filename: target.raw.filename.clone(),
-                matched_by: matched_by.into(),
-                timestamp_delta_secs: delta,
-            });
-            continue;
-        }
+    // Run confidence-tiered 1-to-1 matching passes so stronger matches (exact SHA-256 / ID,
+    // then timestamp+stem ordered by |delta|=0..=tol) ALWAYS precede nameless fallback and
+    // no two canonical source items ever claim the same target item.
+    for tier in [
+        MatchTier::ExactShaOrId,
+        MatchTier::TimestampAndStem,
+        MatchTier::NamelessUnambiguous,
+    ] {
+        let max_delta = match tier {
+            MatchTier::ExactShaOrId => 0,
+            MatchTier::TimestampAndStem => opts.timestamp_tolerance_secs,
+            MatchTier::NamelessUnambiguous => nameless_tol,
+        };
 
-        // Next check target libraries (existing library items => add to album without uploading).
-        if let Some((lib_idx, matched_by, delta)) =
-            library_index.match_item(src, opts.timestamp_tolerance_secs, true, same_ts_count)
-        {
-            // Also check if this matched target library item is already in the target album via exact timestamp + kind
-            // (covers e.g. a photo with a different stem in the source that matched an already-in-album item).
-            let target = &library_index.items[lib_idx];
-            let mut in_album_already = None;
-            if let Some(idxs) = album_index.by_id.get(&target.raw.id)
-                && let Some(alb_idx) = album_index.pick_best(idxs)
-            {
-                in_album_already = Some((alb_idx, "library_id_in_target_album", Some(0)));
-            } else if let Some(ts) = target.raw.capture_timestamp
-                && let Some(idxs) = album_index.by_ts.get(&ts)
-            {
-                for &alb_idx in idxs {
-                    let alb = &album_index.items[alb_idx];
-                    if alb.stem.is_empty() && kinds_compatible(target.kind, alb.kind) {
-                        in_album_already =
-                            Some((alb_idx, "library_timestamp_in_target_album", Some(0)));
-                        break;
+        for allowed_delta in 0..=max_delta {
+            // 1. Target album pass
+            for (idx, src) in canonical.iter().enumerate() {
+                if matched_source.contains(&idx) {
+                    continue;
+                }
+                let matched = match tier {
+                    MatchTier::ExactShaOrId => {
+                        album_index.match_exact_sha_or_id(src, &claimed_album)
+                    }
+                    MatchTier::TimestampAndStem => album_index
+                        .match_timestamp_and_stem(src, allowed_delta, &claimed_album)
+                        .filter(|(_, _, d)| d.abs() == allowed_delta)
+                        .map(|(i, r, d)| (i, r, Some(d))),
+                    MatchTier::NamelessUnambiguous => {
+                        let win_cnt = src.raw.capture_timestamp.map_or(0, |ts| {
+                            count_source_window(
+                                &canonical,
+                                &source_by_ts,
+                                ts,
+                                src.kind,
+                                nameless_tol,
+                            )
+                        });
+                        album_index
+                            .match_nameless_unambiguous(
+                                src,
+                                opts.timestamp_tolerance_secs,
+                                win_cnt,
+                                &claimed_album,
+                            )
+                            .filter(|(_, _, d)| d.abs() == allowed_delta)
+                            .map(|(i, r, d)| (i, r, Some(d)))
+                    }
+                };
+                if let Some((alb_idx, matched_by, delta)) = matched {
+                    claimed_album.insert(alb_idx);
+                    matched_source.insert(idx);
+                    let target = &album_index.items[alb_idx];
+                    already_in_target_album.push(MatchedPlanItem {
+                        source_id: src.raw.id.clone(),
+                        source_filename: src.raw.filename.clone(),
+                        media_kind: src.kind,
+                        capture_timestamp: src.raw.capture_timestamp,
+                        capture_iso_utc: format_iso(src.raw.capture_timestamp),
+                        target_id: target.raw.id.clone(),
+                        target_filename: target.raw.filename.clone(),
+                        matched_by: matched_by.into(),
+                        timestamp_delta_secs: delta,
+                    });
+                }
+            }
+
+            // 2. Target library pass
+            for (idx, src) in canonical.iter().enumerate() {
+                if matched_source.contains(&idx) {
+                    continue;
+                }
+                let win_cnt = src.raw.capture_timestamp.map_or(0, |ts| {
+                    count_source_window(&canonical, &source_by_ts, ts, src.kind, nameless_tol)
+                });
+                let matched = match tier {
+                    MatchTier::ExactShaOrId => {
+                        library_index.match_exact_sha_or_id(src, &claimed_library)
+                    }
+                    MatchTier::TimestampAndStem => library_index
+                        .match_timestamp_and_stem(src, allowed_delta, &claimed_library)
+                        .filter(|(_, _, d)| d.abs() == allowed_delta)
+                        .map(|(i, r, d)| (i, r, Some(d))),
+                    MatchTier::NamelessUnambiguous => library_index
+                        .match_nameless_unambiguous(
+                            src,
+                            opts.timestamp_tolerance_secs,
+                            win_cnt,
+                            &claimed_library,
+                        )
+                        .filter(|(_, _, d)| d.abs() == allowed_delta)
+                        .map(|(i, r, d)| (i, r, Some(d))),
+                };
+                if let Some((lib_idx, matched_by, delta)) = matched {
+                    claimed_library.insert(lib_idx);
+                    matched_source.insert(idx);
+                    let target = &library_index.items[lib_idx];
+                    if let Some((alb_idx, alb_reason, alb_delta)) =
+                        find_unclaimed_album_for_library_item(
+                            src,
+                            target,
+                            &album_index,
+                            &claimed_album,
+                            win_cnt,
+                        )
+                    {
+                        claimed_album.insert(alb_idx);
+                        let alb = &album_index.items[alb_idx];
+                        already_in_target_album.push(MatchedPlanItem {
+                            source_id: src.raw.id.clone(),
+                            source_filename: src.raw.filename.clone(),
+                            media_kind: src.kind,
+                            capture_timestamp: src.raw.capture_timestamp,
+                            capture_iso_utc: format_iso(src.raw.capture_timestamp),
+                            target_id: alb.raw.id.clone(),
+                            target_filename: target.raw.filename.clone(),
+                            matched_by: alb_reason.into(),
+                            timestamp_delta_secs: alb_delta,
+                        });
+                    } else {
+                        add_existing_to_album.push(MatchedPlanItem {
+                            source_id: src.raw.id.clone(),
+                            source_filename: src.raw.filename.clone(),
+                            media_kind: src.kind,
+                            capture_timestamp: src.raw.capture_timestamp,
+                            capture_iso_utc: format_iso(src.raw.capture_timestamp),
+                            target_id: target.raw.id.clone(),
+                            target_filename: target.raw.filename.clone(),
+                            matched_by: matched_by.into(),
+                            timestamp_delta_secs: delta,
+                        });
                     }
                 }
             }
 
-            matched_source_indices.insert(idx);
-            if let Some((alb_idx, alb_reason, alb_delta)) = in_album_already {
-                matched_album_indices.insert(alb_idx);
-                let alb = &album_index.items[alb_idx];
-                already_in_target_album.push(MatchedPlanItem {
-                    source_id: src.raw.id.clone(),
-                    source_filename: src.raw.filename.clone(),
-                    media_kind: src.kind,
-                    capture_timestamp: src.raw.capture_timestamp,
-                    capture_iso_utc: format_iso(src.raw.capture_timestamp),
-                    target_id: alb.raw.id.clone(),
-                    target_filename: target.raw.filename.clone(),
-                    matched_by: alb_reason.into(),
-                    timestamp_delta_secs: alb_delta,
-                });
-            } else {
-                add_existing_to_album.push(MatchedPlanItem {
-                    source_id: src.raw.id.clone(),
-                    source_filename: src.raw.filename.clone(),
-                    media_kind: src.kind,
-                    capture_timestamp: src.raw.capture_timestamp,
-                    capture_iso_utc: format_iso(src.raw.capture_timestamp),
-                    target_id: target.raw.id.clone(),
-                    target_filename: target.raw.filename.clone(),
-                    matched_by: matched_by.into(),
-                    timestamp_delta_secs: delta,
-                });
+            // 3. Target trash/bin pass
+            for (idx, src) in canonical.iter().enumerate() {
+                if matched_source.contains(&idx) {
+                    continue;
+                }
+                let matched = match tier {
+                    MatchTier::ExactShaOrId => {
+                        trash_index.match_exact_sha_or_id(src, &claimed_trash)
+                    }
+                    MatchTier::TimestampAndStem => trash_index
+                        .match_timestamp_and_stem(src, allowed_delta, &claimed_trash)
+                        .filter(|(_, _, d)| d.abs() == allowed_delta)
+                        .map(|(i, r, d)| (i, r, Some(d))),
+                    MatchTier::NamelessUnambiguous => {
+                        let win_cnt = src.raw.capture_timestamp.map_or(0, |ts| {
+                            count_source_window(
+                                &canonical,
+                                &source_by_ts,
+                                ts,
+                                src.kind,
+                                nameless_tol,
+                            )
+                        });
+                        trash_index
+                            .match_nameless_unambiguous(
+                                src,
+                                opts.timestamp_tolerance_secs,
+                                win_cnt,
+                                &claimed_trash,
+                            )
+                            .filter(|(_, _, d)| d.abs() == allowed_delta)
+                            .map(|(i, r, d)| (i, r, Some(d)))
+                    }
+                };
+                if let Some((tr_idx, matched_by, delta)) = matched {
+                    claimed_trash.insert(tr_idx);
+                    matched_source.insert(idx);
+                    let target = &trash_index.items[tr_idx];
+                    restore_from_trash_and_add.push(MatchedPlanItem {
+                        source_id: src.raw.id.clone(),
+                        source_filename: src.raw.filename.clone(),
+                        media_kind: src.kind,
+                        capture_timestamp: src.raw.capture_timestamp,
+                        capture_iso_utc: format_iso(src.raw.capture_timestamp),
+                        target_id: target.raw.id.clone(),
+                        target_filename: target.raw.filename.clone(),
+                        matched_by: format!("trash:{matched_by}"),
+                        timestamp_delta_secs: delta,
+                    });
+                }
             }
-            continue;
         }
-
-        // Next check optional target trash/bin lists so recoverable originals can be restored instead of re-uploaded.
-        if let Some((tr_idx, matched_by, delta)) =
-            trash_index.match_item(src, opts.timestamp_tolerance_secs, true, same_ts_count)
-        {
-            matched_source_indices.insert(idx);
-            let target = &trash_index.items[tr_idx];
-            restore_from_trash_and_add.push(MatchedPlanItem {
-                source_id: src.raw.id.clone(),
-                source_filename: src.raw.filename.clone(),
-                media_kind: src.kind,
-                capture_timestamp: src.raw.capture_timestamp,
-                capture_iso_utc: format_iso(src.raw.capture_timestamp),
-                target_id: target.raw.id.clone(),
-                target_filename: target.raw.filename.clone(),
-                matched_by: format!("trash:{matched_by}"),
-                timestamp_delta_secs: delta,
-            });
-            continue;
-        }
-
-        remaining_indices.push(idx);
     }
 
-    // Deduplicate add_existing_to_album and restore_from_trash_and_add by target_id.
-    let mut seen_target_adds = BTreeSet::new();
-    add_existing_to_album.retain(|item| seen_target_adds.insert(item.target_id.clone()));
-    let mut seen_trash_restores = BTreeSet::new();
-    restore_from_trash_and_add.retain(|item| seen_trash_restores.insert(item.target_id.clone()));
-    restore_from_trash_and_add.sort_by(|a, b| {
+    already_in_target_album.sort_by(|a, b| {
         a.capture_timestamp
             .cmp(&b.capture_timestamp)
-            .then_with(|| a.target_id.cmp(&b.target_id))
+            .then_with(|| a.source_id.cmp(&b.source_id))
     });
-
-    // Sort add_existing_to_album newest-first (matches typical web picker timeline order).
     add_existing_to_album.sort_by(|a, b| {
         b.capture_timestamp
             .cmp(&a.capture_timestamp)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+    restore_from_trash_and_add.sort_by(|a, b| {
+        a.capture_timestamp
+            .cmp(&b.capture_timestamp)
             .then_with(|| a.target_id.cmp(&b.target_id))
     });
 
@@ -912,13 +1204,16 @@ pub fn compute_cross_plan(
         })
         .collect();
 
-    // Stage 4: Classify remaining source items into upload_missing vs needs_review (fail-closed zero-duplicate guard).
+    // Stage 4: Classify remaining source items into upload_missing vs needs_review
+    // (fail-closed zero-duplicate guard across source peers, target album, target library, and target trash).
     let mut upload_missing: Vec<UploadPlanItem> = Vec::new();
     let mut needs_review: Vec<ReviewPlanItem> = Vec::new();
     let mut skipped_reviewed: Vec<ReviewPlanItem> = Vec::new();
 
-    for idx in remaining_indices {
-        let src = &canonical[idx];
+    for (idx, src) in canonical.iter().enumerate() {
+        if matched_source.contains(&idx) {
+            continue;
+        }
         let mut review_reason: Option<&'static str> = None;
         let mut conflicts: Vec<String> = Vec::new();
 
@@ -928,7 +1223,7 @@ pub fn compute_cross_plan(
             let matched_peers: Vec<String> = peers
                 .iter()
                 .copied()
-                .filter(|&p| p != idx && matched_source_indices.contains(&p))
+                .filter(|&p| p != idx && matched_source.contains(&p))
                 .map(|p| canonical[p].raw.id.clone())
                 .collect();
             if !matched_peers.is_empty() {
@@ -938,18 +1233,40 @@ pub fn compute_cross_plan(
         }
 
         if review_reason.is_none() {
-            let same_sec = library_index.same_second_conflicts(src);
-            if !same_sec.is_empty() {
-                review_reason = Some("same_second_different_item_in_target_library");
-                conflicts = same_sec;
+            let alb_near = album_index.nearby_conflicts(src, opts.timestamp_tolerance_secs);
+            if !alb_near.is_empty() {
+                review_reason = Some("nearby_timestamp_collision_in_target_album");
+                conflicts = alb_near;
             }
         }
 
         if review_reason.is_none() {
-            let tz_hits = library_index.timezone_shift_conflicts(src);
+            let lib_near = library_index.nearby_conflicts(src, opts.timestamp_tolerance_secs);
+            if !lib_near.is_empty() {
+                review_reason = Some("nearby_timestamp_collision_in_target_library");
+                conflicts = lib_near;
+            }
+        }
+
+        if review_reason.is_none() {
+            let tr_near = trash_index.nearby_conflicts(src, opts.timestamp_tolerance_secs);
+            if !tr_near.is_empty() {
+                review_reason = Some("nearby_timestamp_collision_in_target_trash");
+                conflicts = tr_near;
+            }
+        }
+
+        if review_reason.is_none() {
+            let mut tz_hits = BTreeSet::new();
+            tz_hits
+                .extend(album_index.timezone_shift_conflicts(src, opts.timestamp_tolerance_secs));
+            tz_hits
+                .extend(library_index.timezone_shift_conflicts(src, opts.timestamp_tolerance_secs));
+            tz_hits
+                .extend(trash_index.timezone_shift_conflicts(src, opts.timestamp_tolerance_secs));
             if !tz_hits.is_empty() {
-                review_reason = Some("timezone_shifted_stem_in_target_library");
-                conflicts = tz_hits;
+                review_reason = Some("timezone_shifted_stem_in_target");
+                conflicts = tz_hits.into_iter().collect();
             }
         }
 
@@ -1038,7 +1355,7 @@ pub fn compute_cross_plan(
         .items
         .iter()
         .enumerate()
-        .filter(|(idx, _)| !matched_album_indices.contains(idx))
+        .filter(|(idx, _)| !claimed_album.contains(idx))
         .map(|(_, item)| PreservedTargetItem {
             target_id: item.raw.id.clone(),
             filename: item.raw.filename.clone(),
@@ -1054,6 +1371,17 @@ pub fn compute_cross_plan(
         + add_existing_to_album.len()
         + restore_from_trash_and_add.len()
         + upload_missing.len();
+
+    // Accounting invariant: every canonical source item lands in exactly one bucket.
+    debug_assert_eq!(
+        already_in_target_album.len()
+            + add_existing_to_album.len()
+            + restore_from_trash_and_add.len()
+            + upload_missing.len()
+            + needs_review.len()
+            + skipped_reviewed.len(),
+        canonical.len()
+    );
 
     let summary = CrossPlanSummary {
         raw_source_items,
@@ -1137,22 +1465,38 @@ mod tests {
         }
     }
 
+    fn empty_list() -> MediaListFile {
+        MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![],
+        }
+    }
+
     #[test]
     fn normalizes_stems_across_original_edited_and_copy_suffixes() {
         assert_eq!(normalize_stem("IMG_0903_Original.HEIC"), "img_0903");
         assert_eq!(normalize_stem("IMG_0903-edited.jpg"), "img_0903");
         assert_eq!(normalize_stem("IMG_0903 (1).JPEG"), "img_0903");
         assert_eq!(normalize_stem("photo_01(2)_Original.png"), "photo_01");
+        assert_eq!(normalize_dedup_stem("IMG_0903_Original.HEIC"), "img_0903");
+        assert_eq!(
+            normalize_dedup_stem("IMG_0903-edited.jpg"),
+            "img_0903-edited"
+        );
+        assert_eq!(normalize_dedup_stem("IMG_0903 (1).jpg"), "img_0903 (1)");
     }
 
     #[test]
-    fn collapses_master_and_cross_device_reencode_duplicates() {
+    fn collapses_master_and_cross_device_reencode_duplicates_without_dropping_edits_or_live_video()
+    {
         let source = MediaListFile {
             version: 1,
             provider: Some("source".into()),
             scope: Some("album".into()),
             items: vec![
-                // Same master_id
+                // Same master_id + same kind => collapsed
                 rec(
                     "s1",
                     Some("M1"),
@@ -1171,7 +1515,7 @@ mod tests {
                     Some((2048, 1536)),
                     Some(500_000),
                 ),
-                // Different master_id, 1px re-encode difference (2049x1537 vs 2048x1536)
+                // Different master_id, 1px re-encode difference (2049x1537 vs 2048x1536) => collapsed
                 rec(
                     "s3",
                     Some("M2"),
@@ -1181,24 +1525,227 @@ mod tests {
                     Some((2049, 1537)),
                     Some(520_000),
                 ),
+                // Companion Live Photo video sharing M1 => MUST NOT be collapsed with Photo!
+                rec(
+                    "s1_vid",
+                    Some("M1"),
+                    Some("IMG_0001.MOV"),
+                    MediaKind::Video,
+                    Some(1_700_000_000),
+                    Some((1080, 1440)),
+                    Some(2_000_000),
+                ),
+                // Cropped -edited variant => MUST NOT be collapsed into s3!
+                rec(
+                    "s3_edit",
+                    Some("M3"),
+                    Some("IMG_0001-edited.jpg"),
+                    MediaKind::Photo,
+                    Some(1_700_000_000),
+                    Some((1200, 1200)),
+                    Some(300_000),
+                ),
             ],
         };
-        let empty = MediaListFile {
-            version: 1,
-            provider: None,
-            scope: None,
-            items: vec![],
-        };
-        let report =
-            compute_cross_plan(&source, &empty, &[], &[], &CrossPlanOptions::default()).unwrap();
-        assert_eq!(report.summary.raw_source_items, 3);
+        let report = compute_cross_plan(
+            &source,
+            &empty_list(),
+            &[],
+            &[],
+            &CrossPlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.summary.raw_source_items, 5);
         assert_eq!(report.summary.collapsed_source_duplicates, 2);
-        assert_eq!(report.summary.canonical_source_items, 1);
-        assert_eq!(report.upload_missing[0].source_id, "s3");
-        assert_eq!(report.source_duplicates_collapsed.len(), 1);
+        assert_eq!(report.summary.canonical_source_items, 3);
+        let kept_ids: BTreeSet<&str> = report
+            .upload_missing
+            .iter()
+            .map(|u| u.source_id.as_str())
+            .collect();
+        assert!(kept_ids.contains("s3"));
+        assert!(kept_ids.contains("s1_vid"));
+        assert!(kept_ids.contains("s3_edit"));
         assert_eq!(
             report.source_duplicates_collapsed[0].collapsed_ids,
             vec!["s1".to_string(), "s2".to_string()]
+        );
+    }
+
+    #[test]
+    fn enforces_one_to_one_claiming_and_stronger_library_precedence() {
+        // Two consecutive photos at ts=1000 and ts=1001; target_album has ONE nameless
+        // photo at ts=1001; target_library has named IMG_0001 at ts=1000.
+        // IMG_0001 must match target_library (exact stem + delta=0) instead of stealing
+        // the nameless album photo at ts=1001, and IMG_0002 cannot share the same target!
+        let source = MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![
+                rec(
+                    "s_1000",
+                    None,
+                    Some("IMG_0001.HEIC"),
+                    MediaKind::Photo,
+                    Some(1_700_001_000),
+                    None,
+                    Some(500_000),
+                ),
+                rec(
+                    "s_1001",
+                    None,
+                    Some("IMG_0002.HEIC"),
+                    MediaKind::Photo,
+                    Some(1_700_001_001),
+                    None,
+                    Some(500_000),
+                ),
+            ],
+        };
+        let target_album = MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![rec(
+                "alb_1001",
+                None,
+                None,
+                MediaKind::Photo,
+                Some(1_700_001_001),
+                None,
+                None,
+            )],
+        };
+        let target_lib = MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![rec(
+                "lib_1000",
+                None,
+                Some("IMG_0001.HEIC"),
+                MediaKind::Photo,
+                Some(1_700_001_000),
+                None,
+                Some(2_000_000),
+            )],
+        };
+
+        let report = compute_cross_plan(
+            &source,
+            &target_album,
+            &[target_lib],
+            &[],
+            &CrossPlanOptions::default(),
+        )
+        .unwrap();
+
+        // s_1000 matches lib_1000 in Tier 2 (timestamp_and_stem, delta=0).
+        assert_eq!(report.summary.add_existing_to_album, 1);
+        assert_eq!(report.add_existing_to_album[0].source_id, "s_1000");
+        assert_eq!(report.add_existing_to_album[0].target_id, "lib_1000");
+        // s_1001 sees source_window_count == 2 (s_1000 is within +-1s), so Tier 3 nameless
+        // matching refuses to guess and Stage 4 fail-closes it into needs_review against alb_1001!
+        assert_eq!(report.summary.already_in_target_album, 0);
+        assert_eq!(report.summary.needs_review, 1);
+        assert_eq!(report.needs_review[0].source_id, "s_1001");
+        assert_eq!(
+            report.needs_review[0].reason,
+            "nearby_timestamp_collision_in_target_album"
+        );
+        assert_eq!(report.summary.upload_missing, 0);
+    }
+
+    #[test]
+    fn prevents_non_transitive_unknown_media_kind_bridge_and_checks_all_target_indexes() {
+        let source = MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![
+                // Photo matching Unknown library entry while album has a nameless Video at same ts
+                rec(
+                    "src_photo",
+                    None,
+                    Some("IMG_0500.HEIC"),
+                    MediaKind::Photo,
+                    Some(1_700_005_000),
+                    None,
+                    Some(400_000),
+                ),
+                // Photo whose timezone-shifted (+5h30m) stem sits in target_album (not library!)
+                rec(
+                    "src_ist",
+                    None,
+                    Some("IMG_0600.HEIC"),
+                    MediaKind::Photo,
+                    Some(1_700_006_000),
+                    None,
+                    Some(400_000),
+                ),
+            ],
+        };
+        let target_album = MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![
+                rec(
+                    "alb_video",
+                    None,
+                    None,
+                    MediaKind::Video,
+                    Some(1_700_005_000),
+                    None,
+                    None,
+                ),
+                rec(
+                    "alb_ist",
+                    None,
+                    Some("IMG_0600.HEIC"),
+                    MediaKind::Photo,
+                    Some(1_700_006_000 + 19_800), // +05:30 UTC offset
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let target_lib = MediaListFile {
+            version: 1,
+            provider: None,
+            scope: None,
+            items: vec![rec(
+                "lib_unknown",
+                None,
+                Some("IMG_0500.HEIC"),
+                MediaKind::Unknown,
+                Some(1_700_005_000),
+                None,
+                Some(1_000_000),
+            )],
+        };
+
+        let report = compute_cross_plan(
+            &source,
+            &target_album,
+            &[target_lib],
+            &[],
+            &CrossPlanOptions::default(),
+        )
+        .unwrap();
+
+        // src_photo must NOT bridge Photo -> Unknown -> Video into already_in_target_album!
+        assert_eq!(report.summary.already_in_target_album, 0);
+        assert_eq!(report.summary.add_existing_to_album, 1);
+        assert_eq!(report.add_existing_to_album[0].source_id, "src_photo");
+        // src_ist must be caught by Stage 4 timezone_shift_conflicts on target_album (+05:30)!
+        assert_eq!(report.summary.upload_missing, 0);
+        assert_eq!(report.summary.needs_review, 1);
+        assert_eq!(report.needs_review[0].source_id, "src_ist");
+        assert_eq!(
+            report.needs_review[0].reason,
+            "timezone_shifted_stem_in_target"
         );
     }
 
@@ -1209,7 +1756,6 @@ mod tests {
             provider: None,
             scope: None,
             items: vec![
-                // Already in target album (nameless target observation)
                 rec(
                     "a1",
                     None,
@@ -1219,7 +1765,6 @@ mod tests {
                     Some((2048, 1536)),
                     Some(600_000),
                 ),
-                // Already in target library (not yet in album)
                 rec(
                     "a2",
                     None,
@@ -1229,7 +1774,6 @@ mod tests {
                     Some((2048, 1536)),
                     Some(700_000),
                 ),
-                // Same-second edited variant of a2 => must route to needs_review!
                 rec(
                     "a2_edit",
                     None,
@@ -1239,7 +1783,6 @@ mod tests {
                     Some((1400, 1400)),
                     Some(350_000),
                 ),
-                // Truly missing => upload_missing
                 rec(
                     "a3",
                     None,
@@ -1249,7 +1792,6 @@ mod tests {
                     Some((2048, 1536)),
                     Some(800_000),
                 ),
-                // Recent video matched only in live nameless library scrape
                 rec(
                     "a4",
                     None,
@@ -1389,18 +1931,12 @@ mod tests {
                 ),
             ],
         };
-        let empty = MediaListFile {
-            version: 1,
-            provider: None,
-            scope: None,
-            items: vec![],
-        };
         let opts = CrossPlanOptions {
             max_upload_batch_files: 2,
             max_upload_batch_bytes: 10_000_000,
             ..Default::default()
         };
-        let report = compute_cross_plan(&source, &empty, &[], &[], &opts).unwrap();
+        let report = compute_cross_plan(&source, &empty_list(), &[], &[], &opts).unwrap();
         assert_eq!(report.upload_batches.len(), 3);
         assert_eq!(report.oversize_uploads.len(), 1);
         assert_eq!(report.oversize_uploads[0].source_id, "u4");
@@ -1433,12 +1969,6 @@ mod tests {
                 ),
             ],
         };
-        let empty = MediaListFile {
-            version: 1,
-            provider: None,
-            scope: None,
-            items: vec![],
-        };
         let lib = MediaListFile {
             version: 1,
             provider: None,
@@ -1455,16 +1985,21 @@ mod tests {
         };
         let mut skip_opts = CrossPlanOptions::default();
         skip_opts.skip_reviewed_ids.insert("edit".into());
-        let r_skip =
-            compute_cross_plan(&source, &empty, std::slice::from_ref(&lib), &[], &skip_opts)
-                .unwrap();
+        let r_skip = compute_cross_plan(
+            &source,
+            &empty_list(),
+            std::slice::from_ref(&lib),
+            &[],
+            &skip_opts,
+        )
+        .unwrap();
         assert_eq!(r_skip.summary.needs_review, 0);
         assert_eq!(r_skip.summary.skipped_reviewed, 1);
         assert_eq!(r_skip.summary.upload_missing, 0);
 
         let mut inc_opts = CrossPlanOptions::default();
         inc_opts.include_reviewed_ids.insert("edit".into());
-        let r_inc = compute_cross_plan(&source, &empty, &[lib], &[], &inc_opts).unwrap();
+        let r_inc = compute_cross_plan(&source, &empty_list(), &[lib], &[], &inc_opts).unwrap();
         assert_eq!(r_inc.summary.needs_review, 0);
         assert_eq!(r_inc.summary.upload_missing, 1);
         assert!(r_inc.upload_missing[0].promoted_from_review);
@@ -1486,12 +2021,6 @@ mod tests {
                 Some(500_000),
             )],
         };
-        let empty = MediaListFile {
-            version: 1,
-            provider: None,
-            scope: None,
-            items: vec![],
-        };
         let lib = MediaListFile {
             version: 1,
             provider: None,
@@ -1506,13 +2035,19 @@ mod tests {
                 Some(2_000_000),
             )],
         };
-        let report =
-            compute_cross_plan(&source, &empty, &[lib], &[], &CrossPlanOptions::default()).unwrap();
+        let report = compute_cross_plan(
+            &source,
+            &empty_list(),
+            &[lib],
+            &[],
+            &CrossPlanOptions::default(),
+        )
+        .unwrap();
         assert_eq!(report.summary.upload_missing, 0);
         assert_eq!(report.summary.needs_review, 1);
         assert_eq!(
             report.needs_review[0].reason,
-            "timezone_shifted_stem_in_target_library"
+            "timezone_shifted_stem_in_target"
         );
     }
 
@@ -1543,12 +2078,6 @@ mod tests {
                 ),
             ],
         };
-        let empty = MediaListFile {
-            version: 1,
-            provider: None,
-            scope: None,
-            items: vec![],
-        };
         let trash = MediaListFile {
             version: 1,
             provider: Some("target-trash".into()),
@@ -1563,9 +2092,14 @@ mod tests {
                 None,
             )],
         };
-        let report =
-            compute_cross_plan(&source, &empty, &[], &[trash], &CrossPlanOptions::default())
-                .unwrap();
+        let report = compute_cross_plan(
+            &source,
+            &empty_list(),
+            &[],
+            &[trash],
+            &CrossPlanOptions::default(),
+        )
+        .unwrap();
         assert_eq!(report.summary.restore_from_trash_and_add, 1);
         assert_eq!(report.summary.upload_missing, 1);
         assert_eq!(
