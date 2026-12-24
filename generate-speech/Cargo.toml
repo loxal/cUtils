@@ -2,7 +2,7 @@
 
 [package]
 name = "generate-speech"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -10,8 +10,8 @@ publish = false
 [dependencies]
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-gcp_auth = { version = "0.12", default-features = false, features = ["aws-lc-rs"] }
-pulldown-cmark = "0.12"
+gcp_auth = { version = "0.13", default-features = false, features = ["aws-lc-rs"] }
+pulldown-cmark = "0.13"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "charset", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }

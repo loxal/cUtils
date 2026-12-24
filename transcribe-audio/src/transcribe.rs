@@ -36,10 +36,7 @@ pub fn load_model(model_path: &Path) -> Result<WhisperContext, Box<dyn std::erro
         .into());
     }
 
-    let ctx = WhisperContext::new_with_params(
-        model_path.to_str().unwrap(),
-        WhisperContextParameters::default(),
-    )?;
+    let ctx = WhisperContext::new_with_params(model_path, WhisperContextParameters::default())?;
 
     Ok(ctx)
 }
@@ -96,13 +93,11 @@ pub fn transcribe(
 
     state.full(params, &pcm_data)?;
 
-    let num_segments = state.full_n_segments()?;
     let mut segments = Vec::new();
-
-    for i in 0..num_segments {
-        let text = state.full_get_segment_text(i)?;
-        let start = state.full_get_segment_t0(i)? as f64 / 100.0;
-        let end = state.full_get_segment_t1(i)? as f64 / 100.0;
+    for segment in state.as_iter() {
+        let text = segment.to_str()?;
+        let start = segment.start_timestamp() as f64 / 100.0;
+        let end = segment.end_timestamp() as f64 / 100.0;
 
         if !text.trim().is_empty() {
             segments.push(Segment {
@@ -116,10 +111,9 @@ pub fn transcribe(
     let detected_lang = if let Some(lang) = language {
         lang.to_string()
     } else {
-        state
-            .full_lang_id_from_state()
+        usize::try_from(state.full_lang_id_from_state())
             .ok()
-            .and_then(|id| WHISPER_LANGS.get(id as usize))
+            .and_then(|id| WHISPER_LANGS.get(id))
             .copied()
             .unwrap_or("en")
             .to_string()

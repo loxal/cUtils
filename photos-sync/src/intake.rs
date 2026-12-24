@@ -269,10 +269,12 @@ fn analyze_archive(path: &Path, block_size: u64) -> Result<AnalyzedArchive> {
         let entry = archive
             .by_index_raw(index)
             .with_context(|| format!("read ZIP entry {index} in {basename}"))?;
+        let entry_name = entry
+            .name()
+            .with_context(|| format!("decode ZIP entry name {index} in {basename}"))?;
         ensure!(
             !entry.encrypted(),
-            "encrypted ZIP entry in {basename}: {}",
-            entry.name()
+            "encrypted ZIP entry in {basename}: {entry_name}"
         );
         let is_dir = entry.is_dir();
         if let Some(mode) = entry.unix_mode() {
@@ -280,11 +282,10 @@ fn analyze_archive(path: &Path, block_size: u64) -> Result<AnalyzedArchive> {
             ensure!(
                 (mode & 0o1000) == 0
                     && (fmt == 0 || (is_dir && fmt == 0o040000) || (!is_dir && fmt == 0o100000)),
-                "disallowed UNIX file mode {mode:#o} in {basename}: {}",
-                entry.name()
+                "disallowed UNIX file mode {mode:#o} in {basename}: {entry_name}"
             );
         }
-        let Some(rel_components) = validate_member_components(entry.name(), is_dir)? else {
+        let Some(rel_components) = validate_member_components(&entry_name, is_dir)? else {
             continue;
         };
         let norm_posix = rel_components.join("/");
@@ -926,7 +927,10 @@ pub fn hash_zip_selected_members(zip_path: &Path) -> Result<BTreeMap<String, (u6
         if entry.is_dir() {
             continue;
         }
-        let Some(parts) = validate_member_components(entry.name(), false)? else {
+        let entry_name = entry
+            .name()
+            .with_context(|| format!("decode ZIP entry name {idx} in {}", zip_path.display()))?;
+        let Some(parts) = validate_member_components(&entry_name, false)? else {
             continue;
         };
         let norm = parts.join("/");

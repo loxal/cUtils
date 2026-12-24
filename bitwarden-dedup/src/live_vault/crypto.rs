@@ -1,4 +1,4 @@
-// Copyright 2026 Alexander Orlov <alexander.orlov@loxal.net>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! Phase 1b crypto layer: KDF + HKDF stretch + EncString decrypt.
 //!
@@ -36,10 +36,10 @@
 use std::num::NonZeroU32;
 
 use aes::Aes256;
-use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use cbc::Decryptor;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -378,13 +378,14 @@ pub fn decrypt(enc: &EncString, key: &SymmetricKey) -> Result<Vec<u8>, CryptoErr
     hmac.update(&enc.data);
     let expected_mac = hmac.finalize().into_bytes();
     // Constant-time compare — never `==`.
-    if !bool::from(expected_mac.ct_eq(&enc.mac)) {
+    if !bool::from(expected_mac.as_slice().ct_eq(&enc.mac)) {
         return Err(CryptoError::HmacMismatch);
     }
 
     let mut buf = enc.data.clone();
-    let pt_len = Decryptor::<Aes256>::new(&key.enc.into(), enc.iv.as_slice().into())
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+    let pt_len = Decryptor::<Aes256>::new_from_slices(&key.enc, &enc.iv)
+        .expect("validated 32-byte key and 16-byte iv")
+        .decrypt_padded::<Pkcs7>(&mut buf)
         .map_err(|_| CryptoError::AesUnpad)?
         .len();
     buf.truncate(pt_len);

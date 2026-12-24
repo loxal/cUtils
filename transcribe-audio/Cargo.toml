@@ -2,16 +2,16 @@
 
 [package]
 name = "transcribe-audio"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-indicatif = "0.17"
+indicatif = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "charset", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-walkdir = "2"
-whisper-rs = "0.12"
+walkdir = "3"
+whisper-rs = "0.16"

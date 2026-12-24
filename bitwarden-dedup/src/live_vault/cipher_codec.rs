@@ -1,4 +1,4 @@
-// Copyright 2026 Alexander Orlov <alexander.orlov@loxal.net>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! Decrypt the `/api/sync` response into the Bitwarden JSON-export
 //! shape that `bitwarden-dedup` (the JSON path) already consumes.
@@ -1006,10 +1006,10 @@ mod tests {
     /// integration tests and unit tests).
     fn encrypt_for_test(key: &SymmetricKey, iv_seed: &[u8], plaintext: &[u8]) -> String {
         use aes::Aes256;
-        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD as B64;
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
         type HmacSha256 = Hmac<Sha256>;
 
@@ -1019,12 +1019,12 @@ mod tests {
             iv[i] = *b;
         }
 
-        let cipher = cbc::Encryptor::<Aes256>::new(key.enc().into(), &iv.into());
+        let cipher = cbc::Encryptor::<Aes256>::new_from_slices(key.enc(), &iv).unwrap();
         let pt_len = plaintext.len();
         let mut buf = vec![0u8; pt_len + 16];
         buf[..pt_len].copy_from_slice(plaintext);
         let ct_len = cipher
-            .encrypt_padded_mut::<Pkcs7>(&mut buf, pt_len)
+            .encrypt_padded::<Pkcs7>(&mut buf, pt_len)
             .unwrap()
             .len();
         buf.truncate(ct_len);
