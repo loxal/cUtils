@@ -1,4 +1,4 @@
-// Copyright 2026 Alexander Orlov <alexander.orlov@loxal.net>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! **"What data is merged into the survivor?"** — survivor patching.
 //!
@@ -249,10 +249,7 @@ fn truncate_notes_to_budget(body: String, folder_overhead: usize) -> (String, bo
         None => {
             // No separator boundary fits. Truncate at a UTF-8-safe
             // character boundary at or below the body budget.
-            let mut cut = body_budget.min(body.len());
-            while cut > 0 && !body.is_char_boundary(cut) {
-                cut -= 1;
-            }
+            let cut = body.floor_char_boundary(body_budget);
             &body[..cut]
         }
     };

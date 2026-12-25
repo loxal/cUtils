@@ -1,4 +1,4 @@
-// Copyright 2026 Alexander Orlov <alexander.orlov@loxal.net>
+// SPDX-FileCopyrightText: Copyright 2026 Alexander Orlov <info@lifub.com>
 
 //! **"Which item survives, and what's the audit trail?"** — pipeline
 //! orchestration.
@@ -627,7 +627,7 @@ pub(crate) fn dedup_items_with_folders(
     let output = items.len();
     let living = items
         .iter()
-        .filter(|v| v.get("deletedDate").map(Value::is_null).unwrap_or(true))
+        .filter(|v| v.get("deletedDate").is_none_or(Value::is_null))
         .count();
 
     DedupStats {

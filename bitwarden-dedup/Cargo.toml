@@ -2,7 +2,7 @@
 
 [package]
 name = "bitwarden-dedup"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 description = "Deduplicate a Bitwarden JSON vault export into an import-ready file while preserving TOTP secrets, FIDO2 credentials, and URI lists"
 license = "MIT"
